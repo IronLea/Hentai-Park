@@ -2638,27 +2638,10 @@ struct DirectoryVisit {
   private func listingDirectoryBody() -> AnyView {
     AnyView(VStack(alignment: .leading, spacing: ParkGap.s) {
       headerBar
-      if showsSearchField {
-        HStack(spacing: 0) {
-          searchField.onAppear {
-            if startInSearch && input.isEmpty && !filterSearch { inputFocused = true }
-          }
-          #if os(macOS)
-          if site.searchAuthors && referenceDomain == nil { authorSearchButton }
-          #endif
-        }
-      }
+      if showsSearchField { searchArea() }
       controlsBar
       if let randomError { Text(tr(randomError)).font(.caption).foregroundStyle(.secondary).padding(.horizontal) }
-      ZStack {
-        if directoryStage != .choosing { GeometryReader { proxy in resultsList(width: proxy.size.width) } }
-        if directoryStage != .closed, let catalog, let channel, let option = channel.directoryOption {
-          categoryDirectory(catalog, feed: channel, option: option)
-            .id(channel.key).opacity(directoryStage == .choosing ? 1 : 0)
-            .allowsHitTesting(directoryStage == .choosing)
-            .accessibilityHidden(directoryStage != .choosing)
-        }
-      }
+      resultsArea()
     }
     .parkPageSurface()
     #if os(macOS)
@@ -2666,6 +2649,29 @@ struct DirectoryVisit {
                          refresh: canRefreshResults && !showAuthors ? refreshResults : nil, back: goBack)
     #endif
     )
+  }
+
+  private func searchArea() -> AnyView {
+    AnyView(HStack(spacing: 0) {
+      searchField.onAppear {
+        if startInSearch && input.isEmpty && !filterSearch { inputFocused = true }
+      }
+      #if os(macOS)
+      if site.searchAuthors && referenceDomain == nil { authorSearchButton }
+      #endif
+    })
+  }
+
+  private func resultsArea() -> AnyView {
+    AnyView(ZStack {
+      if directoryStage != .choosing { GeometryReader { proxy in resultsList(width: proxy.size.width) } }
+      if directoryStage != .closed, let catalog, let channel, let option = channel.directoryOption {
+        categoryDirectory(catalog, feed: channel, option: option)
+          .id(channel.key).opacity(directoryStage == .choosing ? 1 : 0)
+          .allowsHitTesting(directoryStage == .choosing)
+          .accessibilityHidden(directoryStage != .choosing)
+      }
+    })
   }
 
   private func makeDirectoryBody() -> AnyView {
