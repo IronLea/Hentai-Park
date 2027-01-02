@@ -2636,10 +2636,12 @@ struct DirectoryVisit {
   }
 
   private func listingDirectoryBody() -> AnyView {
-    AnyView(VStack(alignment: .leading, spacing: ParkGap.s) {
-      headerBar
+    let header = AnyView(headerBar)
+    let controls = AnyView(controlsBar)
+    return AnyView(VStack(alignment: .leading, spacing: ParkGap.s) {
+      header
       if showsSearchField { searchArea() }
-      controlsBar
+      controls
       if let randomError { Text(tr(randomError)).font(.caption).foregroundStyle(.secondary).padding(.horizontal) }
       resultsArea()
     }
