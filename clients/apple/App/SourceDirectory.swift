@@ -2638,19 +2638,20 @@ struct DirectoryVisit {
   private func listingDirectoryBody() -> AnyView {
     let header = AnyView(headerBar)
     let controls = AnyView(controlsBar)
-    return AnyView(VStack(alignment: .leading, spacing: ParkGap.s) {
+    let surface = AnyView(VStack(alignment: .leading, spacing: ParkGap.s) {
       header
       if showsSearchField { searchArea() }
       controls
       if let randomError { Text(tr(randomError)).font(.caption).foregroundStyle(.secondary).padding(.horizontal) }
       resultsArea()
     }
-    .parkPageSurface()
+    .parkPageSurface())
     #if os(macOS)
-    .libraryPageCommands(search: showsSearchField ? { inputFocused = true } : nil,
-                         refresh: canRefreshResults && !showAuthors ? refreshResults : nil, back: goBack)
+    return AnyView(surface.libraryPageCommands(search: showsSearchField ? { inputFocused = true } : nil,
+                         refresh: canRefreshResults && !showAuthors ? refreshResults : nil, back: goBack))
+    #else
+    return surface
     #endif
-    )
   }
 
   private func searchArea() -> AnyView {
