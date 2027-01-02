@@ -88,7 +88,8 @@ jobs:
           path: ${{ steps.ffi-key.outputs.path }}
           key: ${{ steps.ffi-key.outputs.key }}
       - name: Add Rust targets
-        if: steps.ffi-cache.outputs.cache-hit != 'true'
+        # Gradle can invalidate the restored generated directory before buildCore runs.
+        if: matrix.platform == 'android' || steps.ffi-cache.outputs.cache-hit != 'true'
         run: |
           case '${{ matrix.platform }}' in
             android) rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android ;;
@@ -97,7 +98,7 @@ jobs:
             *) echo "未知构建平台: ${{ matrix.platform }}" >&2; exit 1 ;;
           esac
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        if: steps.ffi-cache.outputs.cache-hit != 'true'
+        if: matrix.platform == 'android' || steps.ffi-cache.outputs.cache-hit != 'true'
         with:
           workspaces: '. -> build/rust'
           shared-key: ${{ matrix.platform }}-${{ matrix.arch }}
