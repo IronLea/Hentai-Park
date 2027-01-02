@@ -24,8 +24,24 @@ pub fn unprotect_site_data(path: String, data: Vec<u8>) -> Result<Vec<u8>> {
     park_storage::privacy::decode(Path::new(&path), data).map_err(|_| StorageError::IoFailure)
 }
 
+/// A committed turn must never be reported as a failed progress write just
+/// because the subsequent, independently retryable file cleanup failed.
+#[derive(uniffi::Record)]
+pub struct ReaderPageResult {
+    pub progress: ChapterProgress,
+    pub cleanup_pending: bool,
+}
+
+#[derive(Clone, Copy, uniffi::Record)]
+pub struct SiteBatchProgress {
+    pub completed: u32,
+    pub total: u32,
+}
+
 #[derive(uniffi::Object, Default)]
 pub struct Request {
+    site_batch: std::sync::Mutex<Option<SiteBatchProgress>>,
+    worker: bool,
     pub(crate) cancelled: CancellationToken,
     pub(crate) playback_page: std::sync::Mutex<Option<crate::source_service::PlaybackConfirmation>>,
 }
@@ -39,6 +55,10 @@ impl Request {
     pub fn cancel(&self) {
         self.cancelled.cancel();
     }
+    /// Only counts are shared with the UI. Skipped and failed entries also count as processed.
+    pub fn site_batch_progress(&self) -> Option<SiteBatchProgress> {
+        *self.site_batch.lock().ok()?
+    }
     pub fn take_playback_confirmation(
         &self,
     ) -> Option<crate::source_service::PlaybackConfirmation> {
@@ -47,6 +67,43 @@ impl Request {
 }
 
 impl Request {
+    pub(crate) fn begin_site_batch(&self, total: usize) {
+        if let Ok(mut slot) = self.site_batch.lock() {
+            *slot = Some(SiteBatchProgress {
+                completed: 0,
+                total: total as u32,
+            });
+        }
+    }
+
+    pub(crate) fn finish_site_item(&self) {
+        if let Ok(mut slot) = self.site_batch.lock() {
+            if let Some(progress) = slot.as_mut() {
+                progress.completed += 1;
+            }
+        }
+    }
+
+    pub(crate) fn worker_child(&self) -> Arc<Self> {
+        Arc::new(Self {
+            worker: true,
+            cancelled: self.cancelled.child_token(),
+            ..Self::default()
+        })
+    }
+
+    pub(crate) fn invocation(&self, seconds: u64) -> park_runtime::Invocation {
+        let call = park_runtime::Invocation::child(
+            std::time::Duration::from_secs(seconds),
+            &self.cancelled,
+        );
+        if self.worker {
+            call
+        } else {
+            call.foreground()
+        }
+    }
+
     pub(crate) fn check(&self) -> Result<()> {
         if self.cancelled.is_cancelled() {
             return Err(StorageError::Cancelled);
@@ -58,6 +115,7 @@ impl Request {
 #[derive(uniffi::Object)]
 pub struct ProgressStore {
     ledger: Ledger,
+    pub(crate) block_undos: std::sync::Mutex<Vec<std::sync::Weak<crate::LibraryBlockUndo>>>,
     pub(crate) chats:
         std::sync::Mutex<std::collections::HashMap<String, std::sync::Weak<crate::TavernChat>>>,
     pub(crate) images: Arc<park_media::ImagePool>,
@@ -66,6 +124,14 @@ pub struct ProgressStore {
 }
 
 impl ProgressStore {
+    pub(crate) fn saved_settings(&self) -> Result<serde_json::Value> {
+        match std::fs::read(self.root.join("settings.json")) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| StorageError::IoFailure),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(serde_json::json!({})),
+            Err(_) => Err(StorageError::IoFailure),
+        }
+    }
+
     pub(crate) fn lock(&self) -> Result<MutexGuard<'_, Connection>> {
         Ok(self.ledger.lock()?)
     }
@@ -94,7 +160,7 @@ impl ProgressStore {
         std::fs::create_dir_all(&root).map_err(|_| StorageError::IoFailure)?;
         let _gate = park_storage::recovery::gate(&root, true)?;
         let db = park_storage::desktop::open(path).map_err(map_desktop_error)?;
-        Self::from_root(root, db, None)
+        Self::from_root(root, db, None, false)
     }
 
     pub fn reader_mode(&self, key: ChapterKey) -> Result<Option<i32>> {
@@ -189,12 +255,13 @@ impl ProgressStore {
         let _gate = park_storage::recovery::gate(&root, true)?;
         let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         park_storage::desktop::upgrade(&mut db).map_err(map_desktop_error)?;
-        Self::from_root(root, db, browser)
+        Self::from_root(root, db, browser, true)
     }
     fn from_root(
         root: std::path::PathBuf,
-        db: Connection,
+        mut db: Connection,
         browser: Option<&dyn crate::RecoveryBrowser>,
+        resume_deletions: bool,
     ) -> Result<Arc<Self>> {
         db.pragma_update(None, "foreign_keys", true)?;
         let schema: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
@@ -204,8 +271,14 @@ impl ProgressStore {
         db.prepare(&format!("{CHAPTERS} LIMIT 0"))?;
         db.prepare("SELECT source,work_id,time,chapter_id,chapter_title,page,page_count,position FROM history LIMIT 0")?;
         crate::recovery::recover(&root, &db, browser)?;
+        // Windows opens short-lived stores for individual jobs. Its queue retries
+        // persisted deletions once during LoadFromDatabaseAsync instead.
+        if resume_deletions {
+            crate::offline::resume_deletions(&mut db)?;
+        }
         // 先重放旧事务，在独占锁释放前完成明文迁移。
         park_storage::privacy::migrate(&root).map_err(|_| StorageError::IoFailure)?;
+        park_storage::backup::remove_legacy_proxy(&root).map_err(|_| StorageError::IoFailure)?;
         let settings = std::fs::read(root.join("settings.json"))
             .ok()
             .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
@@ -216,6 +289,7 @@ impl ProgressStore {
             .clamp(2, 12);
         Ok(Arc::new(Self {
             ledger: Ledger::new(db)?,
+            block_undos: Default::default(),
             chats: Default::default(),
             images: park_media::ImagePool::new(16, image_concurrency as usize),
             image_cache_limit: settings["cacheLimitMb"]
@@ -244,24 +318,50 @@ impl ProgressStore {
             .ledger
             .turn_page(turn, &|| request.cancelled.is_cancelled())?)
     }
+    pub fn save_reading_progress(
+        &self,
+        turn: PageTurn,
+        finished: bool,
+        request: Arc<Request>,
+    ) -> Result<ChapterProgress> {
+        let (progress, _) = self
+            .ledger
+            .save_reading_progress(turn, finished, &|| request.cancelled.is_cancelled())?;
+        Ok(progress)
+    }
     pub fn turn_reader_page(
         &self,
         turn: PageTurn,
         delete_after_read: bool,
         request: Arc<Request>,
-    ) -> Result<ChapterProgress> {
+    ) -> Result<ReaderPageResult> {
+        let finished = turn.page_index == turn.page_count.saturating_sub(1);
+        self.commit_reader_page(turn, finished, delete_after_read, request)
+    }
+    pub fn commit_reader_page(
+        &self,
+        turn: PageTurn,
+        finished: bool,
+        delete_after_read: bool,
+        request: Arc<Request>,
+    ) -> Result<ReaderPageResult> {
         let (progress, became_read) = self
             .ledger
-            .turn_page_with_read_event(turn, &|| request.cancelled.is_cancelled())?;
-        if delete_after_read && became_read {
-            let key = &progress.key;
-            self.delete_finished_downloads(
-                key.source.clone(),
-                key.work_id.clone(),
-                vec![key.chapter_id.clone()],
-            )?;
-        }
-        Ok(progress)
+            .save_reading_progress(turn, finished, &|| request.cancelled.is_cancelled())?;
+        let key = &progress.key;
+        let cleanup_pending = delete_after_read
+            && became_read
+            && self
+                .delete_finished_downloads(
+                    key.source.clone(),
+                    key.work_id.clone(),
+                    vec![key.chapter_id.clone()],
+                )
+                .is_err();
+        Ok(ReaderPageResult {
+            progress,
+            cleanup_pending,
+        })
     }
     pub fn save_bundle_position(
         &self,

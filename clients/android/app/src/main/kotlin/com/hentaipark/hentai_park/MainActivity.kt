@@ -2,13 +2,18 @@ package com.hentaipark.hentai_park
 
 import android.app.Activity
 import android.app.KeyguardManager
+import android.hardware.biometrics.BiometricManager
+import android.hardware.biometrics.BiometricPrompt
+import android.os.Build
 import android.os.Bundle
+import android.os.CancellationSignal
 import android.os.SystemClock
 import android.view.WindowManager
 import kotlinx.coroutines.launch
 import uniffi.park_ffi.Request
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
@@ -37,9 +42,14 @@ import uniffi.park_ffi.StorageException
 private val supportedLanguages = languages.keys.filter(String::isNotBlank)
     .map { Locale.forLanguageTag(it).language }.toSet()
 
+internal val videoDoubleTapSeekOptions = listOf(5, 10, 15, 30)
+internal val videoLongPressSpeedOptions = listOf(2, 3, 4)
+
 private fun systemLanguage(locales: android.os.LocaleList): String =
     (0 until locales.size()).asSequence().map { locales[it] }
         .firstOrNull { it.language in supportedLanguages }?.toLanguageTag() ?: "en"
+
+internal class BlockRulesChanged : Exception()
 
 internal class ReaderPreferences(activity: Activity, internal val store: ProgressStore) {
     val displayOrder = SiteDisplayOrder()
@@ -83,31 +93,29 @@ internal class ReaderPreferences(activity: Activity, internal val store: Progres
         if (enabled && !incognito) privacyGeneration++
         incognito = enabled
     }
-    var proxy by mutableStateOf(data.optString("proxy"))
+    private val appContext = activity.applicationContext
+    var siteDnsFallback by mutableStateOf(AndroidSources.siteDnsFallback(appContext))
         private set
+    suspend fun updateSiteDns(enabled: Boolean) {
+        withContext(Dispatchers.IO) { AndroidSources.updateSiteDns(appContext, enabled) }
+        siteDnsFallback = enabled
+    }
     var replyWithoutAsking by mutableStateOf(data.optJSONArray("replyWithoutAsking")?.let { rows ->
         (0 until rows.length()).mapNotNull { rows.opt(it) as? String }.toSet()
     }.orEmpty())
         private set
     suspend fun rememberReplyPermission(source: String) {
-        val selected = replyWithoutAsking + source
+        setReplyPermissions(replyWithoutAsking + source)
+    }
+    suspend fun setReplyPermissions(selected: Set<String>) {
         save("replyWithoutAsking",org.json.JSONArray(selected))
         replyWithoutAsking = selected
-    }
-    suspend fun setNetworkProxy(address: String) = withContext(kotlinx.coroutines.NonCancellable) {
-        val previous = proxy
-        try {
-            check(withContext(Dispatchers.IO) { WebViewProxy.apply(address) })
-            save("proxy", JSONObject.quote(address))
-            proxy = address
-        } catch (error: Exception) {
-            withContext(Dispatchers.IO) { WebViewProxy.apply(previous) }
-            throw error
-        }
     }
     var autoAppUpdates by mutableStateOf(data.optBoolean("autoAppUpdates",true))
         private set
     var autoSourceUpdates by mutableStateOf(data.optBoolean("autoSourceUpdates",true))
+        private set
+    var ignoreAppDowngrade by mutableStateOf(data.optBoolean("ignoreAppDowngrade", true))
         private set
     var ignoredAppVersion by mutableStateOf(data.optString("ignoredAppUpdate"))
         private set
@@ -116,6 +124,10 @@ internal class ReaderPreferences(activity: Activity, internal val store: Progres
     suspend fun ignoreAppUpdate(version: String) {
         save("ignoredAppUpdate", JSONObject.quote(version))
         ignoredAppVersion = version
+    }
+    suspend fun updateIgnoreAppDowngrade(enabled: Boolean) {
+        save("ignoreAppDowngrade", enabled)
+        ignoreAppDowngrade = enabled
     }
     suspend fun ignorePluginUpdates(versions: Map<String, String>) {
         val merged = JSONObject(ignoredPluginVersions.toString())
@@ -129,7 +141,7 @@ internal class ReaderPreferences(activity: Activity, internal val store: Progres
     }
     var confirmed by mutableStateOf(data.optBoolean("adultConfirmed"))
         private set
-    var mode by mutableIntStateOf(data.optInt("themeMode", 2))
+    var mode by mutableIntStateOf(data.optInt("themeMode", 0))
         private set
     suspend fun theme(value: Int) { save("themeMode", value); mode = value }
     var accentSeed by mutableLongStateOf(data.optLong("seedColor", 0xFFC96442))
@@ -139,6 +151,13 @@ internal class ReaderPreferences(activity: Activity, internal val store: Progres
     var gridColumns by mutableIntStateOf(data.optInt("gridColumns", 0))
         private set
     suspend fun columns(count: Int) { save("gridColumns", count); gridColumns = count }
+    var previewColumns by mutableIntStateOf(data.optInt("previewColumns", 0).let { if (it in 2..8) it else 0 })
+        private set
+    suspend fun changePreviewColumns(count: Int) {
+        val next = if (count in 2..8) count else 0
+        save("previewColumns", next)
+        previewColumns = next
+    }
     var refreshRate by mutableIntStateOf(data.optInt("refreshRate", 0))
         private set
     suspend fun changeRefreshRate(hz: Int) { save("refreshRate", hz); refreshRate = hz }
@@ -167,6 +186,15 @@ internal class ReaderPreferences(activity: Activity, internal val store: Progres
         private set
     suspend fun setFavoriteKindFilter(kind: String) { save("libraryFilterKind",JSONObject.quote(kind));favoriteKind=kind }
     suspend fun setFavoriteSourceFilter(sources: Set<String>) { save("libraryFilterSources",org.json.JSONArray(sources.toList()));favoriteSources=sources }
+    suspend fun clearFavoriteFilters() {
+        val defaults = JSONObject().put("libraryFilterKind", "all").put("libraryFilterSources", org.json.JSONArray())
+            .put("libraryFilterDownloaded", false).put("libraryFilterUnread", false)
+        withContext(Dispatchers.IO) { store.saveShelfPreferences(defaults.toString()) }
+        favoriteKind = "all"
+        favoriteSources = emptySet()
+        favoriteOptions["libraryFilterDownloaded"] = false
+        favoriteOptions["libraryFilterUnread"] = false
+    }
     var readerMode by mutableIntStateOf(data.optInt("readerMode", 0).coerceIn(0,2))
         private set
     suspend fun readingDirection(value: Int) { save("readerMode", value); readerMode = value }
@@ -183,6 +211,13 @@ internal class ReaderPreferences(activity: Activity, internal val store: Progres
         require(value in 0..10)
         save("preloadPages", value)
         preloadPages = value
+    }
+    var verticalPlaybackMode by mutableStateOf(data.optString("verticalPlaybackMode")
+        .takeIf { it == "standard" || it == "immersive" } ?: "ask")
+        private set
+    suspend fun changeVerticalPlaybackMode(mode: String) {
+        save("verticalPlaybackMode", JSONObject.quote(mode))
+        verticalPlaybackMode = mode
     }
     var shortPreload by mutableIntStateOf(data.optInt("shortVideoPreloadCount",2).coerceIn(0,20))
         private set
@@ -205,6 +240,24 @@ internal class ReaderPreferences(activity: Activity, internal val store: Progres
         save(if (preload) "shortVideoPreloadCount" else "shortVideoRetainedCount", value)
         if (preload) shortPreload = value else shortRetain = value
     }
+    var videoDoubleTapSeekSeconds by mutableIntStateOf(
+        data.optInt("videoDoubleTapSeekSeconds", 5).takeIf { it in videoDoubleTapSeekOptions } ?: 5
+    )
+        private set
+    var videoLongPressSpeed by mutableIntStateOf(
+        data.optInt("videoLongPressSpeed", 2).takeIf { it in videoLongPressSpeedOptions } ?: 2
+    )
+        private set
+    suspend fun setVideoDoubleTapSeekSeconds(seconds: Int) {
+        require(seconds in videoDoubleTapSeekOptions)
+        save("videoDoubleTapSeekSeconds", seconds)
+        videoDoubleTapSeekSeconds = seconds
+    }
+    suspend fun setVideoLongPressSpeed(speed: Int) {
+        require(speed in videoLongPressSpeedOptions)
+        save("videoLongPressSpeed", speed)
+        videoLongPressSpeed = speed
+    }
     var readerDual by mutableStateOf(data.optString("readerDual","off"))
         private set
     val comicOptions = ComicOptions(data, ::save)
@@ -218,6 +271,19 @@ internal class ReaderPreferences(activity: Activity, internal val store: Progres
         private set
     var downloadsGrid by mutableStateOf(data.optString("downloadDisplay", "list") == "grid")
         private set
+    var showContinueShelf by mutableStateOf(data.optBoolean("showContinueShelf", true))
+        private set
+    var showHistoryTab by mutableStateOf(data.optBoolean("showHistoryTab", false))
+        private set
+    suspend fun changeContinueShelf(value: Boolean) {
+        save("showContinueShelf", value)
+        showContinueShelf = value
+    }
+    suspend fun changeHistoryTab(value: Boolean) {
+        save("showHistoryTab", value)
+        showHistoryTab = value
+    }
+
     var historyGrid by mutableStateOf(data.optString("historyDisplay", "list") == "grid")
         private set
     suspend fun setHistoryGridDisplay(value: Boolean) {
@@ -227,6 +293,12 @@ internal class ReaderPreferences(activity: Activity, internal val store: Progres
     suspend fun setLibraryGrid(downloads: Boolean, value: Boolean) {
         save(if (downloads) "downloadDisplay" else "libraryDisplay", JSONObject.quote(if (value) "grid" else "list"))
         if (downloads) downloadsGrid = value else favoritesGrid = value
+    }
+    var hiddenDomains by mutableStateOf(data.optJSONArray("hiddenDomains").strings().toSet())
+        private set
+    suspend fun saveHiddenDomains(domains: Set<String>) {
+        save("hiddenDomains", org.json.JSONArray(domains.toList()))
+        hiddenDomains = domains
     }
     var domainOrder by mutableStateOf(data.optJSONArray("domainOrder").strings())
         private set
@@ -285,7 +357,13 @@ internal class ReaderPreferences(activity: Activity, internal val store: Progres
         private set
     var homeMedia by mutableStateOf(data.optString("homeMedia").takeIf { it in mediaLabels } ?: "all")
         private set
-    val homeDomains by derivedStateOf { uniffi.park_ffi.discoveryDomains(domainOrder, homeDimension, homeMedia) }
+    var homePreferLatest by mutableStateOf(data.optBoolean("homePreferLatest"))
+        private set
+    suspend fun setPreferLatest(value: Boolean) {
+        save("homePreferLatest", value.toString())
+        homePreferLatest = value
+    }
+    val homeDomains by derivedStateOf { uniffi.park_ffi.discoveryDomains(domainOrder, homeDimension, homeMedia).filterNot { it in hiddenDomains } }
     suspend fun setHomeScope(dimension: String, media: String) {
         withContext(Dispatchers.IO) { store.saveDiscoveryScope(dimension, media) }
         homeDimension = dimension
@@ -303,13 +381,42 @@ internal class ReaderPreferences(activity: Activity, internal val store: Progres
             listOf("blockedAuthors","blockedWorks").any { (rules.optJSONObject(it)?.length() ?: 0)>0 } ||
             rules.optJSONObject("blockPresets")?.let { p -> p.keys().asSequence().any { p.optJSONObject(it)?.optBoolean("on")==true } }==true
     }
-    suspend fun changeBlockRules(patch: JSONObject) {
-        withContext(Dispatchers.IO) {store.saveBlockRules(patch.toString())}
-        filterJson=JSONObject(filterJson).apply { for(key in patch.keys()) put(key,patch.get(key)) }.toString()
+    private val blockEdits = kotlinx.coroutines.sync.Mutex()
+
+    // Compare and edit the latest snapshot while holding the same lock as the write.
+    // Once the store has accepted a change, cancellation must not leave a stale filter.
+    suspend fun editBlockRules(edit: (JSONObject) -> JSONObject?): Boolean {
+        blockEdits.lock()
+        try {
+            val rules = JSONObject(filterJson)
+            val patch = edit(rules) ?: return false
+            withContext(kotlinx.coroutines.NonCancellable) {
+                withContext(Dispatchers.IO) { store.saveBlockRules(patch.toString()) }
+                for (key in patch.keys()) rules.put(key, patch.get(key))
+                filterJson = rules.toString()
+            }
+            return true
+        } finally { blockEdits.unlock() }
     }
+
+    suspend fun changeBlockRules(patch: JSONObject, expected: String = filterJson) {
+        val snapshot = JSONObject(expected)
+        editBlockRules { rules ->
+            if (patch.keys().asSequence().any { rules.opt(it)?.toString() != snapshot.opt(it)?.toString() }) {
+                throw BlockRulesChanged()
+            }
+            patch
+        }
+    }
+
     suspend fun addBlockedTag(tag: String) {
-        val tags = withContext(Dispatchers.IO) { store.addBlockedTag(tag) }
-        filterJson = JSONObject(filterJson).put("blockedTags", org.json.JSONArray(tags)).toString()
+        blockEdits.lock()
+        try {
+            withContext(kotlinx.coroutines.NonCancellable) {
+                val tags = withContext(Dispatchers.IO) { store.addBlockedTag(tag) }
+                filterJson = JSONObject(filterJson).put("blockedTags", org.json.JSONArray(tags)).toString()
+            }
+        } finally { blockEdits.unlock() }
     }
     var aggregateExcluded by mutableStateOf(data.optJSONArray("aggregateExcluded").strings().toSet())
         private set
@@ -382,7 +489,19 @@ internal class ReaderPreferences(activity: Activity, internal val store: Progres
         save("pdfPagesPerFile", pages)
         pdfPages=pages
     }
-    val translateEngine = data.optString("translateEngine").ifBlank { "google" }
+    var translateEngine by mutableStateOf(data.optString("translateEngine").takeIf { it in setOf("google", "custom") } ?: "google")
+        private set
+    suspend fun changeTranslateEngine(engine: String) {
+        val next = if (engine == "custom") "custom" else "google"
+        save("translateEngine", JSONObject.quote(next))
+        translateEngine = next
+    }
+    var autoTranslateSearch by mutableStateOf(data.optBoolean("autoTranslateSearch", false))
+        private set
+    suspend fun autoSearchTranslation(enabled: Boolean) {
+        save("autoTranslateSearch", enabled)
+        autoTranslateSearch = enabled
+    }
     var autoTranslate by mutableStateOf(data.optBoolean("autoTranslateContent"))
         private set
     var dictionaryReminders by mutableStateOf(data.optBoolean("tagDownloadReminders",true))
@@ -439,10 +558,19 @@ internal class ReaderPreferences(activity: Activity, internal val store: Progres
         private set
     var novelSpeechRate by mutableFloatStateOf(data.optDouble("novelSpeechRate", .5).toFloat().coerceIn(.2f,.8f))
         private set
+    fun previewFontSize(points: Float) { fontSize = points.coerceIn(12f, 42f) }
+    fun previewNovelLineHeight(value: Float) { novelLineHeight = value.coerceIn(1.2f, 2.8f) }
+    fun previewNovelLetterSpacing(value: Float) { novelLetterSpacing = value.coerceIn(0f, 4f) }
+    fun previewNovelMargin(value: Float) { novelMargin = value.coerceIn(8f, 48f) }
+    fun previewNovelGap(value: Float) { novelParagraphGap = value.coerceIn(0f, 36f) }
+    fun previewNovelDim(value: Float) { novelDim = value.coerceIn(0f, 0.7f) }
+    fun previewNovelBrightness(value: Float) { novelBrightness = value.coerceIn(-1f, 1f) }
+    fun previewNovelAutoScroll(value: Float) { novelAutoScroll = value.coerceIn(10f, 100f) }
+    fun previewNovelSpeechRate(value: Float) { novelSpeechRate = value.coerceIn(0.2f, 0.8f) }
     suspend fun changeNovelSpeechRate(value: Float) {
         val rate = value.coerceIn(.2f,.8f)
-        save("novelSpeechRate", rate)
         novelSpeechRate = rate
+        save("novelSpeechRate", rate)
     }
     var novelAutoScroll by mutableFloatStateOf(data.optDouble("novelAutoScroll", 30.0).toFloat().coerceIn(10f,100f))
         private set
@@ -630,12 +758,34 @@ class MainActivity : ComponentActivity() {
         }
     }
     internal var readerKey: ((Int) -> Boolean)? = null
+    internal var readerKeyEvent: ((android.view.KeyEvent) -> Boolean)? = null
+    internal var readerKeyUp: ((android.view.KeyEvent) -> Boolean)? = null
+    internal var windowFocusCount by mutableIntStateOf(0)
+        private set
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) windowFocusCount++
+    }
     override fun onKeyDown(keyCode: Int, event: android.view.KeyEvent?): Boolean {
-        if (resumed && !locked && event != null && event.repeatCount == 0 && event.hasNoModifiers()
-            && readerKey?.invoke(keyCode) == true) return true
+        if (resumed && !locked && event != null && event.hasNoModifiers()) {
+            if (readerKeyEvent?.invoke(event) == true) return true
+            val isVolume = keyCode == android.view.KeyEvent.KEYCODE_VOLUME_UP ||
+                keyCode == android.view.KeyEvent.KEYCODE_VOLUME_DOWN
+            if (readerKey != null) {
+                if (event.repeatCount == 0 && readerKey?.invoke(keyCode) == true) return true
+                // 吞掉长按音量键重复事件，避免漏给系统调节音量
+                if (isVolume && event.repeatCount > 0) return true
+            }
+        }
         return super.onKeyDown(keyCode, event)
     }
+    override fun onKeyUp(keyCode: Int, event: android.view.KeyEvent?): Boolean {
+        if (resumed && !locked && event != null && readerKeyUp?.invoke(event) == true) return true
+        return super.onKeyUp(keyCode, event)
+    }
     internal var readerSystemBars by mutableStateOf(false)
+    internal var novelSystemBarLight by mutableStateOf<Boolean?>(null)
+    internal var novelSystemBarColor by mutableStateOf<Color?>(null)
     private var foreground by mutableIntStateOf(0)
     private var activityStarted by mutableStateOf(false)
     private var notificationEntry by mutableIntStateOf(0)
@@ -661,6 +811,7 @@ class MainActivity : ComponentActivity() {
     private var awayAt: Long? = null
     internal var preferences: ReaderPreferences? = null
         private set
+    private var biometricCancel: CancellationSignal? = null
     private val auth = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
         authPending = false
         val authenticated = it.resultCode == Activity.RESULT_OK
@@ -670,12 +821,43 @@ class MainActivity : ComponentActivity() {
     }
     private fun promptUnlock(prefs: ReaderPreferences) {
         if (authPending || !resumed) return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val authenticators = BiometricManager.Authenticators.BIOMETRIC_WEAK or
+                BiometricManager.Authenticators.DEVICE_CREDENTIAL
+            val manager = getSystemService(BiometricManager::class.java)
+            if (manager != null && manager.canAuthenticate(authenticators) == BiometricManager.BIOMETRIC_SUCCESS) {
+                authPending = true
+                val signal = CancellationSignal()
+                biometricCancel = signal
+                val prompt = BiometricPrompt.Builder(this)
+                    .setTitle(prefs.tr("验证身份以解锁 HentaiPark"))
+                    .setAllowedAuthenticators(authenticators)
+                    .build()
+                prompt.authenticate(signal, mainExecutor, object : BiometricPrompt.AuthenticationCallback() {
+                    override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult?) {
+                        authPending = false
+                        biometricCancel = null
+                        if (preferences == null) unlockResult = true
+                        locked = false
+                        awayAt = null
+                    }
+                    override fun onAuthenticationError(errorCode: Int, errString: CharSequence?) {
+                        authPending = false
+                        biometricCancel = null
+                        awayAt = null
+                    }
+                })
+                return
+            }
+        }
+        @Suppress("DEPRECATION")
         val intent = getSystemService(KeyguardManager::class.java)
             .createConfirmDeviceCredentialIntent(prefs.tr("验证身份以解锁 HentaiPark"), null) ?: return
         authPending = true
         auth.launch(intent)
     }
     override fun onCreate(savedInstanceState: Bundle?) {
+        enableEdgeToEdge()
         super.onCreate(savedInstanceState)
         libraryLink=intent.action==OPEN_LIBRARY_UPDATES
         authPending = savedInstanceState?.getBoolean("credentialPending") == true
@@ -703,9 +885,7 @@ class MainActivity : ComponentActivity() {
                     val settings = withContext(Dispatchers.IO) {
                         opened = openLibrary(this@MainActivity)
                         stage = "preferences"
-                        ReaderPreferences(this@MainActivity,opened!!).also {
-                            WebViewProxy.apply(it.proxy)
-                        }
+                        ReaderPreferences(this@MainActivity,opened!!)
                     }
                     preferences = settings
                     locked = settings.locked && unlockResult != true
@@ -731,7 +911,7 @@ class MainActivity : ComponentActivity() {
             }
             DisposableEffect(library) {
                 val owned = library
-                onDispose { owned?.first?.copy?.close(); owned?.second?.close() }
+                onDispose { owned?.first?.copy?.close(); owned?.second?.let(ReaderPageQueue::retire) }
             }
             val state = library
             if (state == null) {
@@ -759,7 +939,7 @@ class MainActivity : ComponentActivity() {
                 val notify = try { RuntimeJournal.takeStartupNotice() }
                     catch (e: CancellationException) { throw e }
                     catch (_: Exception) { false }
-                if (notify) android.widget.Toast.makeText(this@MainActivity, prefs.tr("已开启 debug 模式"), android.widget.Toast.LENGTH_SHORT).show()
+                if (notify) android.widget.Toast.makeText(this@MainActivity, prefs.tr("已开启详细调试日志"), android.widget.Toast.LENGTH_SHORT).show()
             }
             LaunchedEffect(prefs.refreshRate) { applyRefreshRate(prefs.refreshRate) }
             LaunchedEffect(prefs.protectWindow) {
@@ -791,23 +971,31 @@ class MainActivity : ComponentActivity() {
                 catch (_: Exception) { prefs.backupFailed=true }
             }
             val dark = prefs.mode == 2 || (prefs.mode == 0 && isSystemInDarkTheme())
-            val scheme = remember(dark, prefs.accent) { parkColors(dark, prefs.accent) }
-            LaunchedEffect(dark, readerSystemBars) {
-                val lightBackground = !dark && !readerSystemBars
+            val scheme = remember(dark, prefs.accentSeed) { parkColors(this@MainActivity, dark, prefs.accentSeed) }
+            LaunchedEffect(dark, readerSystemBars, novelSystemBarLight, novelSystemBarColor, scheme.surface) {
+                val lightBackground = novelSystemBarLight ?: (!dark && !readerSystemBars)
+                val background = novelSystemBarColor ?: if (readerSystemBars) Color.Black else scheme.surface
                 val controller = WindowCompat.getInsetsController(window, window.decorView)
                 controller.isAppearanceLightStatusBars = lightBackground
                 controller.isAppearanceLightNavigationBars = lightBackground
+                window.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(background.toArgb()))
                 if (android.os.Build.VERSION.SDK_INT < 35) {
-                    val background = if (readerSystemBars) Color.Black else scheme.surface
                     @Suppress("DEPRECATION")
                     window.statusBarColor = background.toArgb()
                     @Suppress("DEPRECATION")
                     window.navigationBarColor = if (android.os.Build.VERSION.SDK_INT >= 26) background.toArgb() else android.graphics.Color.BLACK
                 }
             }
-            CompositionLocalProvider(LocalLayoutDirection provides prefs.layoutDirection, LocalParkPreferences provides prefs) {
+            CompositionLocalProvider(
+                LocalLayoutDirection provides prefs.layoutDirection,
+                LocalParkPreferences provides prefs,
+                LocalAppLocked provides locked,
+                LocalWindowFocusCount provides windowFocusCount,
+            ) {
                 MaterialTheme(colorScheme = scheme, shapes = parkShapes) {
                     FoldViewport(this@MainActivity) {
+                        var unlockedOnce by remember { mutableStateOf(!locked) }
+                        LaunchedEffect(locked) { if (!locked) unlockedOnce = true }
                         if (!prefs.confirmed) {
                             var failed by remember { mutableStateOf(false) }
                             var saving by remember { mutableStateOf(false) }
@@ -829,31 +1017,42 @@ class MainActivity : ComponentActivity() {
                                 OnboardingPoint(R.drawable.settings_privacy,prefs.tr("书架、历史和账号只保存在这台设备上，可以随时备份或删除。"))
                                 if (failed) Text(prefs.tr("保存失败，请重试"), color = MaterialTheme.colorScheme.error)
                             }
-                        } else if (locked) {
-                            var prompted by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(false) }
-                            LaunchedEffect(resumed) {
-                                if (resumed && !prompted) {
-                                    prompted = true
-                                    promptUnlock(prefs)
-                                }
-                            }
-                            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                                Column(horizontalAlignment = Alignment.CenterHorizontally,
-                                    verticalArrangement = Arrangement.spacedBy(20.dp)) {
-                                    Text(prefs.tr("HentaiPark 已锁定"), style = MaterialTheme.typography.headlineSmall,
-                                        fontFamily = androidx.compose.ui.text.font.FontFamily.Serif)
-                                    Button(onClick = { promptUnlock(prefs) }) { Text(prefs.tr("解锁")) }
-                                }
-                            }
-                        } else if (!prefs.onboarded) {
+                        } else if (!prefs.onboarded && !locked) {
                             OnboardingSetup(prefs)
                         } else {
-                            navigation.SaveableStateProvider("library") {
-                                TranslationPage(store) {
-                                    key(notificationEntry) {
-                                        CoverMotionHost(resumed && !prefs.blurCovers) {
-                                            WorkUndoHost(store, prefs) {
-                                                OfflineLibrary(store, prefs) { library=null;attempt++ }
+                            Box(Modifier.fillMaxSize()) {
+                                if (unlockedOnce && prefs.onboarded) {
+                                    navigation.SaveableStateProvider("library") {
+                                        TranslationPage(store) {
+                                            key(notificationEntry) {
+                                                CoverMotionHost(resumed && !locked && !prefs.blurCovers) {
+                                                    WorkUndoHost(store, prefs, locked) {
+                                                        OfflineLibrary(store, prefs) { library=null;attempt++ }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if (resumed && !locked && prefs.onboarded) BrowserProgressBanner(prefs)
+                                if (locked) {
+                                    androidx.activity.compose.BackHandler(enabled = true) {}
+                                    var prompted by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(false) }
+                                    LaunchedEffect(resumed, locked) {
+                                        if (resumed && locked && !prompted) {
+                                            prompted = true
+                                            promptUnlock(prefs)
+                                        } else if (!locked) {
+                                            prompted = false
+                                        }
+                                    }
+                                    Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.surface) {
+                                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                            Column(horizontalAlignment = Alignment.CenterHorizontally,
+                                                verticalArrangement = Arrangement.spacedBy(20.dp)) {
+                                                Text(prefs.tr("HentaiPark 已锁定"), style = MaterialTheme.typography.headlineSmall,
+                                                    fontFamily = androidx.compose.ui.text.font.FontFamily.Serif)
+                                                ParkButton(onClick = { promptUnlock(prefs) }) { Text(prefs.tr("解锁")) }
                                             }
                                         }
                                     }
@@ -883,6 +1082,12 @@ class MainActivity : ComponentActivity() {
         activityStarted=false
         if (!authPending) awayAt = SystemClock.elapsedRealtime()
         super.onStop()
+    }
+    override fun onDestroy() {
+        biometricCancel?.cancel()
+        biometricCancel = null
+        VoicePlaybackService.stopAll(applicationContext)
+        super.onDestroy()
     }
     override fun onStart() {
         super.onStart()

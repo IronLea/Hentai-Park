@@ -8,6 +8,8 @@
 
 Reading, playback, comments, subscriptions and downloads vary by site. Check what the app offers for each site. Site updates may require an app upgrade.
 
+Incompatible updates appear separately and are excluded from Update all. If the app is too old, you can see the minimum version and check for software updates. Installed plugins that become incompatible are paused with settings and sign-in data preserved.
+
 Update checks ask before removing withdrawn official plugins, their settings, login sessions and stored files. Downloaded content is retained, and personal plugins are unaffected.
 
 Enable **Remember filters** and apply your selection to reuse it the next time you open the same site search or feed. Dates include both endpoints and exclude works without a recognizable date. itch.io search can filter by author and genre. KUN Galgame search can filter by resource platform and language. E-Hentai lets you filter by a minimum rating of 0–5 stars.
@@ -16,11 +18,17 @@ On E-Hentai, nhentai, JM and WNACG, choose **Select tags** in the work details, 
 
 On the JM Categories page you can combine tags and sort the results. Ordinary tags search the tag field. Adding a popular keyword or special category searches all fields, including titles and authors.
 
-On Apple devices, sign in to E-Hentai and open Site favorites in the library to browse folders. Select a destination in the work’s site interactions. Local favorites stay separate.
+On Android, expand or collapse the original tags on an MRDS article. Tap a tag to see related articles, or long-press it to copy, translate, subscribe to updates, or block it. Comments and replies are read-only.
+
+On Apple devices, sign in and open Site favorites in the library to browse saved works on E-Hentai, JM and PicACG. E-Hentai and JM support filtering by folder. PicACG lists the most recently saved works first. JM can save works to the default location or an existing custom folder. Local favorites are stored separately. To sign back in automatically when a JM session expires, enable the option in JM site settings and sign in again. Your username and password are saved on this device and cleared when you sign out.
 
 In site settings, you can set the User-Agent and headers for HTTPS requests the plugin sends to that site. Enter headers as a JSON object, for example `{"Accept-Language":"en"}`. To import cookies, enter `name=value; theme=dark`. Saving merges them into the homepage host’s (or the declared site origin’s, for an external landing page) cookies, updating entries with the same name and root path (`/`). Backups containing site accounts or cookies require encryption.
 
 When you sign in to PicACG (哔咔漫画) manually, the app keeps a session token and discards your password. Sign in again when the token expires. Only the optional managed account stores encrypted credentials for automatic sign-in.
+
+## Domain priority and site diagnostics
+
+In site settings, save the domains in priority order or reset to the plugin defaults. Run diagnostics for one site or a batch of enabled sites. One action measures response times and checks every supported page type on all declared domains. You can cancel the run or retry failed sites. Full checks use more data. Web uses the server network. Resolving a URL does not verify playback. Checks never reorder domains, disable sites or upload images automatically.
 
 ## Supported sites
 
@@ -43,6 +51,24 @@ When you sign in to PicACG (哔咔漫画) manually, the app keeps a session toke
 | Tavern | Chub AI · Character Tavern · RisuRealm |
 | Game resources | KUN Galgame · GalgameX · 次元茶馆 · Shuishi Games |
 | Online games | itch.io · Gamcore |
+
+Open Pixiv under Creator communities and choose Novels, or select Novels in the Work type search filter. On Web, macOS, Linux and Windows, paste a link to an individual novel into the Pixiv search box to open its details. Save and resume each story separately. Return to its details to open the previous or next story when available. The reader shows plain text. Open the original for illustrations. The same Pixiv login and access rules apply.
+
+On Web, macOS, Linux and Windows, select Author within Pixiv to search for creators. Searching by nickname requires signing in to Pixiv. You can look up a numeric UID or paste a public profile link without signing in. Select an author on a work’s details page to open the matching tab and browse pages of illustrations, manga or novels. On existing installations, review the Pixiv update under Sites.
+
+Rule34Video opens on the ratings chart. You can also browse the latest or most popular videos, or explore by category.
+
+CamwhoresBay offers latest, most viewed, top rated, categories, tags and playlists. Rankings cover today, this week, this month or all time.
+
+MissAV opens with recommendations, followed by the monthly chart. Chinese subtitles and uncensored leaks have separate sections. If recommendations fail, related titles may come from the same series or feature the same performer.
+
+Hanime1 search and categories support combined tags, publication dates and duration filters. Iwara offers latest and trending videos, content ratings and a subscriptions feed after sign-in. Filtering by the site's ratings can shorten search pages.
+
+Eporner and Rule34Video offer sorting by duration. Pornhub and PornPics offer chart periods, XVideos lists new uploads, and EroASMR has a top 100. Book18 sorts by views or likes. Gamcore has new releases and charts by period. The itch.io HTML5 chart also includes general-audience games.
+
+91, Huangdou and Huangguo short dramas use the main site first and try mirrors on certain network errors.
+
+SpankBang opens on trending videos by default. If the site denies access to recommendations on your network, you can still try the trending list, the tag directory or search independently.
 
 xHamster and KoreanBJ.club recordings use native playback first. For formats supported only by the site player, the app opens the playback page. In-app downloads are unavailable during web playback.
 
@@ -79,7 +105,7 @@ The selected image is uploaded to a search service only after you start the sear
 | --- | --- |
 | JavBus · JavDB | Work information, preview images, magnets |
 
-Use Search work information on a category page to access its market-ranking providers and additional sites such as JavBus and JavDB. Market information providers offer search, filters and details in the app. Studio works retain their site identity; public catalog searches may be slower. Ranking details prefer the original provider by default, with an option to select another provider. Search can use all sites, the category preference or one site. JAV details offer code copying and copying or opening magnets. Choose detail and search providers in the ranking settings at the top right, separately from content filters. FC2 may require login for search and details.
+Use Search work information on a category page to access its market-ranking providers and additional sites such as JavBus and JavDB. Market information providers offer search, filters and details in the app. Studio works retain their site identity; public catalog searches may be slower. Ranking details prefer the original provider by default, with an option to select another provider. Search can use all sites, the category preference or one site. JAV details offer code copying and copying or opening magnets. Choose detail and search providers in the ranking settings at the top right, separately from content filters. FC2 may require login for search and details. The public FC2 search form no longer offers a type filter.
 
 Only information supplied by the provider is shown; images and magnets may be unavailable. Magnets require a compatible external app; this app does not download torrent content. JavBus may require a VPN or proxy and regional age verification inside the app.
 

@@ -10,6 +10,15 @@ extension ProgressSession {
         await Self.favoritesChanged([work.libraryID])
     }
 
+    /// 历史菜单复用书目快照，避免为判断原站互动额外请求详情。
+    public func storedInteractionAvailable(_ work: LibraryWork) async throws -> Bool {
+        try await run { store, _ in
+            guard let raw = try store.storedWork(source: work.source, work: work.workId) else { return false }
+            let item = try JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any]
+            return item?["interactionAvailable"] as? Bool != false
+        }
+    }
+
     public func storedAuthors(_ work: LibraryWork) async throws -> [String] {
         try await run { store, _ in
             guard let raw = try store.storedWork(source: work.source, work: work.workId) else { return [] }
@@ -18,17 +27,26 @@ extension ProgressSession {
         }
     }
 
-    public func blockHistoryWork(_ work: LibraryWork, author: String? = nil) async throws {
-        try await run { store, _ in try store.blockLibraryItem(source: work.source, work: work.workId, title: work.title, author: author) }
-        await MainActor.run { NotificationCenter.default.post(name: .parkHistoryChanged, object: nil) }
+    public func blockHistoryWork(_ work: LibraryWork, author: String? = nil) async throws -> LibraryBlockUndo? {
+        try await blockSiteWork(source: work.source, workId: work.workId, title: work.title, author: author)
     }
 
-    public func blockSiteWork(source: String, workId: String, title: String, author: String? = nil) async throws {
-        try await run { store, _ in try store.blockLibraryItem(source: source, work: workId, title: title, author: author) }
-        await MainActor.run {
-            NotificationCenter.default.post(name: .parkHistoryChanged, object: nil)
-            NotificationCenter.default.post(name: .parkHomeSiteVisibilityChanged, object: nil)
+    public func blockSiteWork(source: String, workId: String, title: String, author: String? = nil) async throws -> LibraryBlockUndo? {
+        let undo = try await run { store, _ in
+            try AppleContentRules.write {
+                try store.blockLibraryItemWithUndo(source: source, work: workId, title: title, author: author)
+            }
         }
+        if let undo { await Self.blockRulesChanged(id: undo.ruleId(), author: undo.isAuthor()) }
+        return undo
+    }
+
+    public func undoLibraryBlock(_ undo: LibraryBlockUndo) async throws -> Bool {
+        let restored = try await run { store, _ in
+            try AppleContentRules.write { try store.undoLibraryBlock(undo: undo) }
+        }
+        if restored { await Self.blockRulesChanged(id: undo.ruleId(), author: undo.isAuthor()) }
+        return restored
     }
 
     public func workCardHistoryByWork() async throws -> [LibraryWorkID: WorkCardHistory] {
@@ -101,6 +119,7 @@ extension ProgressSession {
                 "mediaKind": item.mediaKind ?? siteMedia,
                 "contentDomain": domain,
             ]
+            if let allowed = item.interactionAvailable { summary["interactionAvailable"] = allowed }
             if let cover = item.cover, !cover.isEmpty { summary["cover"] = cover }
             if let aspect = item.coverAspect { summary["coverAspect"] = aspect }
             if let blurred = item.coverBlurred { summary["coverBlurred"] = blurred }
@@ -156,10 +175,11 @@ extension ProgressSession {
         public let name: String
     }
 
-    public func siteFavoriteFolders(_ library: SourceLibrary, site: InstalledSite) async throws -> [SiteFolder] {
+    public func siteFavoriteFolders(_ library: SourceLibrary, site: InstalledSite,
+                                    confirmation: ManualRead? = nil) async throws -> [SiteFolder] {
         guard site.favoriteFolders else { return [] }
         let raw = try await siteRead(library, site: site.key, method: .favoriteFolders,
-                                     arguments: "[]", confirmation: nil)
+                                     arguments: "[]", confirmation: confirmation)
         let folders = try JSONDecoder().decode([SiteFolder].self, from: Data(raw.utf8))
         var seen = Set<String>()
         guard folders.allSatisfy({
@@ -170,14 +190,15 @@ extension ProgressSession {
     }
 
     public func siteFavorites(_ library: SourceLibrary, site: InstalledSite,
-                              folder: String?, page: Int, cursor: String?) async throws -> SiteWorkPage {
+                              folder: String?, page: Int, cursor: String?,
+                              confirmation: ManualRead? = nil) async throws -> SiteWorkPage {
         guard site.favorites else { throw SourceFailure.Unsupported }
         var options: [String: Any] = ["page": page]
         options["folder"] = folder
         options["cursor"] = cursor
         let arguments = try JSONSerialization.data(withJSONObject: [options])
         let raw = try await siteRead(library, site: site.key, method: .favorites,
-                                     arguments: String(decoding: arguments, as: UTF8.self), confirmation: nil)
+                                     arguments: String(decoding: arguments, as: UTF8.self), confirmation: confirmation)
         return try await decodeSitePage(raw, source: site.key, cursor: cursor, strictCursor: true)
     }
 
@@ -195,5 +216,33 @@ extension ProgressSession {
                 work: work.workId, change: change, request: request)
             return try JSONDecoder().decode([Interaction].self, from: Data(response.utf8))
         }
+    }
+}
+
+extension ProgressSession {
+    public struct TimedMessage: Decodable, Identifiable, Sendable {
+        public let id: String
+        public let text: String
+        public let time: Double
+        public let lane: Int
+    }
+
+    public func supportsTimedMessages(_ library: SourceLibrary, source: String) async throws -> Bool {
+        let root = directory
+        return try await run { _, request in
+            let raw = try library.service(directory: root, request: request).sourceManifest(source: source, request: request)
+            let row = try JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any]
+            let caps = row?["capabilities"] as? [String: Any]
+            return caps?["danmaku"] as? Bool == true
+        }
+    }
+
+    public func timedMessages(_ library: SourceLibrary, key: ChapterKey) async throws -> [TimedMessage] {
+        struct ResultPage: Decodable { let items: [TimedMessage] }
+        let options: [String: Any] = ["episodeId": key.chapterId, "context": [String: String]()]
+        let arguments = try JSONSerialization.data(withJSONObject: [key.workId, options] as [Any])
+        let raw = try await siteRead(library, site: key.source, method: .danmaku,
+                                     arguments: String(decoding: arguments, as: UTF8.self), confirmation: nil)
+        return try JSONDecoder().decode(ResultPage.self, from: Data(raw.utf8)).items
     }
 }

@@ -83,7 +83,7 @@
     },
     key: 'canovel',
     name: 'CA情色小说',
-    version: '0.0.10', minAppVersion: '0.9.2',
+    version: '0.0.13', minAppVersion: '0.9.2',
     type: 'novel',
     category: 'novel',
     language: 'zh',
@@ -91,7 +91,8 @@
     homepage: HOME,
     domains: ['canovel.com'],
     description: '中文短篇与分篇小说，支持搜索和正文阅读',
-    network: {
+    diagnostics: {checks: {auto: true}},
+    network: {endpoints: [{key: 'primary', origin: 'https://canovel.com'}],
       mode: 'native',
       vpnHint: true,
       headers: {
@@ -104,7 +105,7 @@
     linkPatterns: ['canovel\\.com/article/([0-9]+)'],
     idPattern: '^[1-9]\\d+$',
     defaultFeed: 'latest',
-    feeds: [{ key: 'latest', label: '最新' }, {key: 'categories', label: '分类', options: [categoryFilter]}],
+    feeds: [{ key: 'latest', label: '最新' }, {key: 'categories', label: '分类', directory: {option: 'category', mode: 'page'}, options: [categoryFilter]}],
     searchFilters: [categoryFilter],
     async filterOptions(request) {
       if (request.filter !== 'category') throw Park.error('CONFIG', '筛选参数无效');
@@ -142,7 +143,7 @@
         uploaded: main?.querySelector('time.published')?.getAttribute('datetime') || '',
         chapters: null,
         tags: labels.length ? [{namespace: 'tag', label: '标签', tags: [...new Set(labels)].map(name => ({name, keyword: name}))}] : [],
-        description: excerpt.length > 400 ? excerpt.slice(0, 400) + '…' : excerpt,
+        description: excerpt.length > 400 ? excerpt.slice(0, 400).replace(/[\uD800-\uDBFF]$/, '') + '…' : excerpt,
       };
     },
     async textChapter(value, chapterId) {

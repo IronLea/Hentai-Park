@@ -11,14 +11,14 @@ import {
 } from '@hentai-park/source-host';
 import { toPluginError, toAbortError, type PluginManifest, type PluginError } from '@hentai-park/source-contract';
 import { interceptRequests } from './interception.js';
-import type { BrowserCookie } from './index.js';
+import type { BrowserCookie, BrowserRoute } from './index.js';
 import { createBrowserTunnel } from './browser-tunnel.js';
 import { getSourceUserAgent } from './user-agent.js';
 
 export interface GuardedContextOptions {
   domains: string[];
   browserNetwork?: boolean;
-  prepareRequest?: (request: NetworkRequest) => Promise<Record<string, string>>;
+  prepareRequest?: (request: NetworkRequest, source: ReturnType<BrowserRoute['request']>) => Promise<Record<string, string>>;
   response?: (request: { url: string; method: string }, response: NetworkResponse) => Promise<void>;
   navigationDomains?: string[];
   frameDomains?: string[];
@@ -32,6 +32,8 @@ export interface GuardedContextOptions {
   userDataDirectory?: string;
   executablePath?: string;
   signal?: AbortSignal;
+  /** 仅取消容量等待。复用池里的上下文不应被第一次请求的超时关闭。 */
+  slotSignal?: AbortSignal;
   allowPopups?: boolean;
   allowDeclaredWebSockets?: boolean;
   relaxStaticSubresources?: boolean;
@@ -45,6 +47,8 @@ export interface GuardedPageContext {
   readonly activePage: Page;
   readonly lastError?: PluginError;
   resetError(): void;
+  // 人工验证交回原读取时，收窄到普通读取可用的子框架与网络处理器。
+  resumeRead?(frames: string[], hooks: Pick<GuardedContextOptions, 'prepareRequest' | 'response'>): void;
   close(): Promise<void>;
 }
 
@@ -218,7 +222,7 @@ async function acquireSharedBrowser(executablePath?: string): Promise<{
 
 /** A browser context with no network path outside the shared checked HTTP boundary. */
 export async function createGuardedContext(options: GuardedContextOptions): Promise<GuardedPageContext> {
-  await acquireContextSlot(options.signal);
+  await acquireContextSlot(options.slotSignal ?? options.signal);
   let sharedLease: Awaited<ReturnType<typeof acquireSharedBrowser>> | undefined;
   let dedicatedTunnel: Awaited<ReturnType<typeof createBrowserTunnel>> | undefined;
   let dedicatedBrowser: Browser | undefined;
@@ -468,9 +472,10 @@ export async function createGuardedContext(options: GuardedContextOptions): Prom
                 ...(options.signal ? [options.signal] : []),
               ]),
             };
+            if (options.prepareRequest) input.headers = await options.prepareRequest(input, request);
             if (tunnel) {
               tunnel.approve(pinned.target, pinned.addresses);
-              await route.continueRequest!(options.prepareRequest ? await options.prepareRequest(input) : headers);
+              await route.continueRequest!(input.headers ?? headers);
               return;
             }
             const effectiveDomains = domains ?? [pinned.target.hostname];
@@ -484,6 +489,7 @@ export async function createGuardedContext(options: GuardedContextOptions): Prom
                   undefined,
                   options.maxResourceBytes ?? 32 * 1024 * 1024,
                 ).request(input);
+            await options.response?.({ url: input.url, method: request.method() }, result);
             const bytes = Buffer.from(result.body, 'base64');
             if (bytes.length > (options.maxResourceBytes ?? 32 * 1024 * 1024)) throw failure('PARSE');
             await route.fulfill({ status: result.status, headers: result.headers, body: bytes });
@@ -501,7 +507,7 @@ export async function createGuardedContext(options: GuardedContextOptions): Prom
           ? {
               maxBytes: options.maxResourceBytes ?? 32 * 1024 * 1024,
               captureUrls: options.captureResponseUrls ?? options.resourceUrls,
-              response: options.response,
+              response: async (raw, response) => options.response?.(raw, response),
               error: (error) => {
                 lastError = toPluginError(error);
               },
@@ -542,6 +548,13 @@ export async function createGuardedContext(options: GuardedContextOptions): Prom
       },
       get lastError() {
         return lastError;
+      },
+      resumeRead(frames, hooks) {
+        if (options.allowPopups || options.allowDeclaredWebSockets || closed) throw failure('BLOCKED');
+        options.frameDomains = options.frameDomains?.filter(domain => frames.includes(domain));
+        options.prepareRequest = hooks.prepareRequest;
+        options.response = hooks.response;
+        lastError = undefined;
       },
       resetError() {
         lastError = undefined;

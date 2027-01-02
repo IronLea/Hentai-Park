@@ -12,13 +12,18 @@ pnpm --dir clients/web verify:structure
 pnpm --dir clients/web typecheck
 pnpm --dir clients/web build
 pnpm --dir clients/web --filter @hentai-park/browser-worker exec playwright install chromium
+node clients/web/scripts/test-ranking-voice-navigation.mjs
 pnpm --dir clients/web start
 pnpm --dir clients/web dev
 ```
 
 Linux 原生运行还需 Playwright 系统库，可使用 `playwright install --with-deps chromium`。Dockerfile 已安装匹配锁文件的 Chromium 和系统库，不需要宿主机安装浏览器。运行镜像使用生产依赖，由 tini 管理进程。
 
+[Web 检查工作流](../../.github/workflows/web-ci.yml)在构建并安装 Chromium 后执行[回归脚本](../../clients/web/scripts/test-ranking-voice-navigation.mjs)。脚本使用临时数据库、一次性卷密钥和本地演示站点，覆盖备份重放与迁移、榜单、音声及图文导航、无推荐空态和无痕搜索后退。无需启动正式实例或提供用户密钥。
+
 `assets/sources/*.js`、`assets/runtime/park_runtime.js` 是唯一人工维护来源。`build` 生成被忽略的 `clients/web/assets` 副本、polyfill、应用版本和兼容索引，使用真实 SourceHost/QuickJS inspect 计算 manifest 与 SHA-256。插件声明和共享 SDK 原样使用；版本读取根 `pubspec.yaml`。`sources:index` 也重新复制共享资产。启动、开发与 Windows 启动器在产物缺失或共享资产变化时重建，普通 Web 源码修改后执行 `build`。
+
+索引生成后按 `assets/sources/index.json` 逐个核对官方源的键。缺少任何官方源时构建失败并列出缺失项。其他候选的兼容性结果按索引日志和 `source-rejections.json` 核查。
 
 运行路径从脚本位置确定，`.env` 固定读取 `clients/web/.env`，相对 `DATA_DIR` 和 `DOWNLOAD_DIR` 相对 `clients/web` 解释。默认数据位于 `clients/web/data`。启动器保留项目路径隔离的互斥、Windows Job Object 子进程回收、关闭通知及浏览器自动打开。
 
@@ -34,6 +39,8 @@ Web 阅读页通过 `preferOffline=true` 优先查找已完成下载。服务端
 
 发现首页和分区页共享同一站点的推荐列表。如果任一已展开的站点栏仍在读取该列表，收起另一处的站点栏会保留当前请求。最后一处收起时可取消尚未完成的读取。
 
+无痕作品搜索把当前查询保存在 React 页面状态中。路由写浏览器历史前去掉查询词，`hpFrom` 从浏览器当前路径生成。搜索结果页读取内部查询，离页清理搜索快照。搜索框基础样式与焦点规则集中在 [search-box.css](../../clients/web/apps/web/src/search-box.css)。
+
 ## 本地构建容器
 
 预构建镜像使用独立的 [compose.yaml](../../clients/web/compose.yaml)。从源码构建时，在仓库根目录执行以下命令。先按[部署说明](../../clients/web/DEPLOYMENT.md)通过环境变量或 `clients/web/.env` 配置凭据及访问地址，不要将凭据写入受 Git 跟踪的文件。
@@ -47,9 +54,15 @@ docker compose -f clients/web/compose.yaml -f clients/web/compose.build.yaml up 
 
 ## 发布流水线
 
-从默认分支手动运行 `web-release.yml`。镜像版本取自 `clients/web/package.json`，与原生客户端独立。工作流先执行 Web 检查并构建 linux/amd64 镜像；启用发布后构建 linux/amd64 与 linux/arm64，并推送到 Docker Hub。可用架构以对应标签的镜像清单为准。
+独立发布从默认分支手动运行 `web-release.yml`。镜像版本取自 `clients/web/package.json`，与原生客户端独立。工作流先执行 Web 检查，再分别构建 linux/amd64 和 linux/arm64。关闭 `publish` 时只构建，不登录或推送。
 
-构建任务仅需仓库读取权限。发布任务在 `release` 环境中读取 `DOCKERHUB_USERNAME` 和 `DOCKERHUB_TOKEN`，目标镜像由仓库变量 `DOCKERHUB_IMAGE` 指定。稳定版发布版本号和 `latest` 标签，每个构建附源码提交标签；固定部署产物使用镜像 digest。
+[全平台发布](../DEVELOPMENT.md#跨平台构建与发布)的 `build` 和 `build-and-publish` 模式都并行运行 Web 检查、两个架构的 Docker 构建和原生端构建。候选镜像按摘要推送到两个仓库，不写入版本、提交或 `latest` 标签。即使某个平台随后失败，仓库也可能已收到无标签的镜像。候选运行将运行号、提交、版本、架构及镜像摘要分别保存为 `web-digest-amd64` 和 `web-digest-arm64` 工件，保留 7 天。
+
+通过验包后，`build-and-publish` 自动创建版本标签并读取本次运行的两份镜像摘要，`publish` 则读取指定候选运行的摘要。两种模式都会核对来源并在两个仓库预检双架构索引。缺少工件、元数据不匹配或镜像不可用时停止发布。临时网络故障可重跑失败的作业。如果工件过期或无标签镜像已被清理，须重新构建并验收同一提交，再使用新的运行号及对应的 APK 摘要。
+
+每个架构只构建一次，按摘要推送到 Docker Hub 和 GitHub Container Registry（GHCR）。两端各自合并架构清单，发布版本号和 `sha-<完整提交号>` 标签。稳定版同时更新两端的 `latest`，体验版须勾选 `prerelease`。工作流逐个核对同名标签的镜像索引和两种 Linux 架构。任一端失败时，全平台发布不会继续创建 GitHub Release。两个仓库的写入独立，重跑前应检查已推送的标签。
+
+Docker Hub 使用仓库变量 `DOCKERHUB_IMAGE` 和 `release` 环境中的 `DOCKERHUB_USERNAME`、`DOCKERHUB_TOKEN`。GHCR 使用小写的 `ghcr.io/<仓库所有者>/<仓库名>`，通过 `GITHUB_TOKEN` 和 `packages: write` 授权。首次推送后检查包的可见性。需要匿名拉取时，将包设为 Public。已有同名包须授予此仓库的 Actions 写权限。
 
 ## 工程文档
 

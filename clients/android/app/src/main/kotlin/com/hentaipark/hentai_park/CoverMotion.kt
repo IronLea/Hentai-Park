@@ -168,9 +168,9 @@ internal class CoverOrigin(val key: CoverKey, val detail: Boolean, private val m
 }
 
 @Composable
-internal fun rememberCoverOrigin(source: String, row: JSONObject): CoverOrigin {
+internal fun rememberCoverOrigin(source: String, row: JSONObject, id: String = row.optString("id")): CoverOrigin {
     val host = LocalCoverMotion.current
-    val key = CoverKey(source, row.optString("id"), row.optString("cover"))
+    val key = CoverKey(source, id, row.optString("cover"))
     return remember(host, key, row) { CoverOrigin(key, false, host, row) }
 }
 
@@ -178,16 +178,15 @@ internal fun rememberCoverOrigin(source: String, row: JSONObject): CoverOrigin {
 internal fun rememberDetailCover(source: String, id: String, preview: JSONObject?): CoverOrigin? {
     val host = LocalCoverMotion.current ?: return null
     val key = CoverKey(source, id, preview?.optString("cover").orEmpty())
-    return remember(host, key) {
-        if (host.seed(key, true) == null) null else CoverOrigin(key, true, host)
-    }
+    if (key.url.isBlank()) return null
+    return remember(host, key, preview) { CoverOrigin(key, true, host, preview) }
 }
 
 @Composable
 internal fun CoverMotionHost(enabled: Boolean, content: @Composable () -> Unit) {
     val scope = rememberCoroutineScope()
     val prefs = LocalParkPreferences.current
-    val motion = remember(enabled, prefs.incognito, prefs.proxy) { if (enabled) CoverMotion(scope) else null }
+    val motion = remember(enabled, prefs.incognito) { if (enabled) CoverMotion(scope) else null }
     val covers = remember(motion, prefs.dataSavingMode) {
         if (motion == null || prefs.incognito) null else DecodedCovers()
     }

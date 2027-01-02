@@ -1,12 +1,17 @@
 mod catalog;
 mod crypto;
 mod engine;
-pub use catalog::{installed_manifest, release, Installed, PluginPreview, SourceCatalog};
+mod foreground;
+pub use foreground::{hidden_time, set_app_foreground};
+pub use catalog::bind_public_endpoint;
+pub use catalog::{
+    compatible_manifest, installed_manifest, release, Installed, PluginPreview, SourceCatalog,
+};
 mod native_host;
 mod pool;
 mod state;
 pub use engine::{Capabilities, Error, Invocation, SourceRuntime};
-pub use native_host::NativeHost;
+pub use native_host::{browser_document, NativeHost};
 use serde_json::Value;
 pub use state::SourceState;
 use std::sync::Arc;

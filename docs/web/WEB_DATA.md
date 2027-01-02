@@ -50,7 +50,7 @@ DATA-002 的 worker 以 `domain_events` 为不可变事件源，通过 `event_ou
 
 Web 在既有 SQLite 卷中添加可空的 `works.reader_mode`，保留 Schema 16 的读写入口。Web JSON 备份用作品元数据内的 `localReaderMode` 携带该项，导入后还原为本地列。缺少此字段的旧备份在合并时保留现有选择，显式空值恢复跟随默认。`.parkbak` 沿用作品的 `readerMode` 字段。
 
-跨站迁移在一个 SQLite 写事务中合并目标收藏、分类、章节进度、历史和小说笔记。章节只按标题或章节编号在两侧都唯一时匹配；目标已有进度取较新值。任一带进度的旧章节无法无歧义匹配时保留原收藏，避免迁移造成数据丢失。
+跨站迁移在一个 SQLite 写事务中合并目标收藏、分类、章节进度、历史和小说笔记。只有归一化后的非空完整标题在两侧都唯一时才匹配章节，目标已有进度取较新值。目标目录明确不完整，或选择复制进度后仍有进度无法匹配时，保留原收藏。
 
 `mediaKind` 只描述阅读、播放、音声、游戏或内容渲染方式，固定值包括 `comic`、`article`、`novel`、`video`、`voice`、`game`、`tavern`、`mixed`、`unknown`；它不能把 `comic` 改名为 `manga`。`category`/`sourceCategory` 描述来源分类，支持 feed、article、doujin、gallery、illustration、anime、aiDrama、jav、adult、shortvideo、recording、live、asmr、novel、tavern、game、onlineGame、other，二者不能混为一谈。`metadataOnly`、`reverseSearchOnly`、`rankingOnly` 是 `CapabilitySnapshot` 能力限制，不是普通作品分类。
 
@@ -59,6 +59,8 @@ Web 在既有 SQLite 卷中添加可空的 `works.reader_mode`，保留 Schema 1
 `capability_json` 保存完整 `CapabilitySnapshot`，包含必需布尔字段、`capturedAt` 和 `sourceVersion`，并可带插件协议声明的附加布尔标记。它不是 `Record<string, boolean>`；禁止把时间和版本强制转换成能力开关。`metadataOnly`、`reverseSearchOnly`、`rankingOnly` 不改变作品的 mediaKind/category。
 
 历史继承 `WorkIdentity`，`chapterId`、`chapterTitle`、`page`、`pageCount`、`position` 都可选，因此可以表达作品级历史、章节级历史、单集视频和无章节作品。`Chapter` 仍独立保存阅读状态、页进度以及视频位置/时长，阅读和视频语义互不覆盖。
+
+打开详情时，已有历史的作品只刷新最近一条记录的时间，保留续看目标和章节版本。首次访问创建无章节、无进度的作品级记录，首次写入章节进度时移除这条空记录。`chapter.progressed` 事件携带 `visit: true` 时，客户端刷新历史顺序并保留卡片上的阅读或播放位置。
 
 ## 下载状态机与租约 fencing
 
@@ -121,9 +123,16 @@ worker 停止时先停止新扫描并取消活动调用，等待有超时与信�
 
 Compose 使用独立密钥卷，本机模式按数据目录生成密钥，直接运行 Server 时提供 `WEB_DATA_KEY_FILE`，见[密钥及迁移步骤](../../clients/web/DEPLOYMENT.md#先准备卷外密钥)。模型密钥绑定连接与地址，待恢复的站点数据按站点、字段隔离。手动备份默认使用口令加密，账号、Cookie、模型密钥分区要求加密。自动备份从卷外密钥派生独立密钥，原有明文文件不会被重新加密。加密文件内层沿用以下结构。
 
-格式固定为 `hentai-park-web-backup`、manifest version 1，分区枚举见 `WEB_API.md`。默认完整稳定分区不包含账号、Cookie 或下载元数据，用户可分别显式加入。恢复 works 的公开元数据、章节类型与字幕关联、作品级 null 历史、分类收藏、订阅基线、内容事件与已读状态；SQL 布尔 0 必须保持禁用，不以 `=== false` 误判。
+格式固定为 `hentai-park-web-backup`、manifest version 1，分区枚举见 `WEB_API.md`。默认完整稳定分区不包含账号、Cookie 或下载元数据，用户可分别显式加入。恢复作品公开元数据、章节进度、未指定章节的作品历史、分类收藏、订阅基线、内容事件与已读状态。新建章节时从归档读取类型与字幕关联，已有章节沿用本地目录信息。SQL 布尔 0 必须保持禁用，不以 `=== false` 误判。
 
 导入先严格校验全部结构，再在同一 savepoint 中按稳定身份合并。缺失外键、未知字段、临时授权、签名 URL 或任意本地 path 都不能静默跳过。已有较新的阅读进度和未选中的本地数据保留；恢复的源注册保持禁用，只有可信安装的插件可运行。JSON 下载分区不含真实文件、租约和活跃检查点，恢复后明确标记 `BACKUP_FILES_NOT_INCLUDED`，不能宣称离线文件已经恢复。包含文件与插件私有状态的实例搬迁须迁移完整持久化目录，并停止写入后复制 SQLite 及其必要状态；不导入移动端资产。
+
+### 章节合并与预览
+
+- 按站点、作品和章节标识定位已有章节，保留本地标题、顺序、节点类型、字幕关联和目录可见性。仅当归档的 `progress_updated_at` 晚于本地时才更新进度，并将本地 `version` 加一。重复导入旧包不改变版本，旧页面仍需通过版本检查。
+- [公共备份](../DEVELOPMENT.md#备份)中的小说位置映射到 `text_offset`，漫画映射到 `page_progress`。不能仅凭位置为零判断未读或已播放。Web 通过章节元数据中的 `progressPageCount` 和 `progressTimes` 携带总量及两类时间。已由 `park-daemon` 扩展的库同步读写 `page_count`、`page_updated_ms` 和 `position_updated_ms`。
+- [导入预览](../../clients/web/apps/api/src/backup.ts)在同一读取快照中按归档引用的键取作品、章节、收藏和历史，在绑定原卷密钥的内存库执行合并。预览不写主库。其他参与合并的分区仍可能整表读取，完整归档仍需单独测量响应时间和峰值内存。
+- 跨站迁移另按[唯一标题和目录完整性](../DEVELOPMENT.md#迁移与缓存)判断。刷新目录后标记为 `absentFromDirectory` 的章节可保留进度，不能作为迁移目标。
 
 ## 集成验证证据边界
 
@@ -134,7 +143,7 @@ Compose 使用独立密钥卷，本机模式按数据目录生成密钥，直接
 
 迁移10新增小说UTF-16位置、小说笔记、分类排序、作品真实内容更新时间、订阅跨批扫描/内容关联及词包/酒馆持久化；将旧viewer/tab任一已读合并为eventId单事实。迁移11新增有限直播录制参数和反搜结果历史；迁移12新增用户显式保存的私有查询图，迁移13保存酒馆会话的非秘密设置；迁移14新增独立模型连接及世界书术语包；迁移15新增 `download_files.sha256`、`subscriptions.label`、`subscription_events.post_snapshot_json` 以及高频查询复合索引。下载实时速率与字节遥测通过内存态 `download.telemetry` SSE 通道按 1Hz 推送，不写入持久化 `domain_events`。备份除原生 `hentai-park-web-backup` JSON 外，支持与 Android 客户端双向互通的 `.parkbak` Gzip 归档导出与导入。旧迁移历史保持，未知高版本仍拒绝。
 
-发现分类沿用空数组表示全部。外观设置按次保存分类选择和分区顺序，至少保留一个分类。恢复默认顺序仅更新 `domainOrder`，保留已选分类和站点顺序。
+外观中的首页兴趣 `homeCategories` 沿用空数组表示全部，手动选择时至少保留一个分类。站点管理中的 `hiddenDomains` 记录隐藏的分类，允许全部隐藏。分类以 `homeSourceDomains` 的站点分组为先，未分组时使用站点声明的分类。恢复默认顺序仅更新 `domainOrder`，保留兴趣、显隐和站点顺序。
 
 发现页的公共相册沿用站点当前推荐目录及其默认筛选。相册按用户本地日历的首尾日期筛选，确认后生效。刷新重新读取同一范围的第一页，追加失败重试原游标。返回原相册时恢复该浏览历史条目的筛选和可复用结果。列数和默认折叠状态随用户设置保存。
 
@@ -146,6 +155,6 @@ Compose 使用独立密钥卷，本机模式按数据目录生成密钥，直接
 
 下载的列表和网格共用作品、章节与筛选。列表标题和网格封面打开筛选范围内最近读过的可用章节；没有阅读记录时按章节顺序打开。列表封面和网格标题打开原作详情。具体章节仍可从展开的章节列表进入。
 
-整部漫画 PDF 导出可在请求中指定 `pagesPerFile`，取 0 到 5000 的整数，0 表示不分卷。未指定时使用保存的 `pdfPagesPerFile`。缺页后返回下载页的重试链接保留本次导出的分卷值。
+单章和整部漫画的 PDF 导出均支持 `preview=1`，可先读取已下载页数、原图体积、单卷上限和是否需要分卷。每卷最多 1,000 页且原图合计不超过 256 MiB。`pagesPerFile` 取 0 到 5,000 的整数，正数作为页数上限，达到页数或体积限制即另起一卷。0 表示只导出单个 PDF，超限返回 `PDF_VOLUME_LIMIT`。未指定时使用保存的 `pdfPagesPerFile`。导出面板只调整本次选择，重试时可修改分卷值，下载页筛选保留。
 
 游戏直连任务在实例数据库保存作品、资源版本与渠道标识、文件名、提取码、解压密码及状态。获取当次链接的凭证仅在内存中使用。游戏成品保存在实例数据目录的 `game-downloads/`，备份完整实例时须连同数据库保存。取消和中断传输不会公开部分文件。

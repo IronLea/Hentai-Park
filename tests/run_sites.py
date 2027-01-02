@@ -1,5 +1,6 @@
 """Build a separate Android test app, run on a disposable AVD and publish only typed results."""
 import argparse
+import base64
 import hashlib
 import json
 import os
@@ -26,12 +27,12 @@ PACKAGE = "com.hentaipark.hentai_park.sitetests"
 SUITE = PACKAGE + "/com.hentaipark.hentai_park.SiteSuite"
 IMAGE = "system-images;android-35;google_apis;x86_64"
 REPORT = ROOT / "tests/site-report.md"
-STEPS = ("manifest feed ranking filters page2 detail search cover comments comic novel offers game "
-         "card media reverse targets resolve article magnets runner").split()
+STEPS = ("manifest account feed ranking filters page2 detail search cover comments comic novel offers game "
+         "card media reverse targets resolve article magnets subscription entry runner").split()
 STEP_SET = set(STEPS)
-CODES = set("OK WEB_ONLY MANUAL LOGIN NETWORK DNS FIREWALL DENIED BLOCKED TIMEOUT CANCELLED "
+CODES = set("NO_CREDENTIALS INVALID_CREDENTIALS AUTH_UNVERIFIED OK WEB_ONLY MANUAL LOGIN NETWORK DNS FIREWALL DENIED BLOCKED TIMEOUT CANCELLED "
             "UNSUPPORTED UNAVAILABLE CONFIG PARSE LIMIT STORAGE ERROR EMPTY DECODE MISMATCH "
-            "REPEATED NO_MATCH NO_TARGET DEMO_ONLY".split())
+            "REPEATED NO_MATCH NO_TARGET DEMO_ONLY SKIPPED RESOLVED UPLOAD_REQUIRED NO_SAMPLE".split())
 EVENTS = set("WEBVIEW CHALLENGE CONFIRM READY RETRY NET_RETRY".split())
 HIDDEN = sp.CREATE_NO_WINDOW if WIN else 0
 
@@ -166,9 +167,9 @@ def classification(row):
                 has_restricted = True
             else:
                 has_review = True
-        elif code in ("LOGIN", "FIREWALL", "BLOCKED"):
+        elif code in ("LOGIN", "FIREWALL", "BLOCKED", "NO_CREDENTIALS", "INVALID_CREDENTIALS", "AUTH_UNVERIFIED"):
             has_restricted = True
-        elif code in ("WEB_ONLY", "NO_MATCH", "NO_TARGET", "DEMO_ONLY"):
+        elif code in ("WEB_ONLY", "NO_MATCH", "NO_TARGET", "DEMO_ONLY", "SKIPPED", "RESOLVED", "UPLOAD_REQUIRED", "NO_SAMPLE"):
             has_partial = True
         elif code != "OK":
             has_review = True
@@ -181,6 +182,12 @@ def classification(row):
     return "通过"
 
 
+def catalog_digest(index):
+    # 历史报告只绑定当次实测的插件和版本，后续升级不改变报告。
+    snapshot = [[item["key"], item["version"]] for item in index]
+    return hashlib.sha256(json.dumps(snapshot, separators=(",", ":")).encode()).hexdigest()
+
+
 def publish(index, rows, started, revision="unknown", apk_hash="unknown"):
     check(len(index) == len(rows), "Incomplete run")
     check(re.fullmatch(r"[0-9a-zA-Z._-]{1,32}", revision), "Invalid revision")
@@ -191,7 +198,7 @@ def publish(index, rows, started, revision="unknown", apk_hash="unknown"):
         "# Android 全站点测试",
         "",
         f"测试时间为 {started} 至 {end}（UTC）。",
-        f"Android 15 · x86_64 · 全新模拟器 · 共 {len(index)} 个插件 · 提交 {revision} · APK {apk_hash}。",
+        f"Android 15 · x86_64 · 全新模拟器 · 共 {len(index)} 个插件 · 提交 {revision} · APK {apk_hash} · 清单 {catalog_digest(index)}。",
         "，".join(f"{k} {counts[k]}" for k in ("通过", "部分验证", "受限", "待复查")) + "。",
         "",
         "各项仅代表本次抽样。未列出的步骤未执行。媒体已验证真实线路起播或网页播放入口。"
@@ -232,7 +239,38 @@ def review_keys_from_report():
     return keys
 
 
-def execute(work, env, index, target_keys=None, concurrency=3, revision="unknown", apk_hash="unknown"):
+def wait_for_network(adb):
+    # A fresh AVD can have a default route before DNS is usable. Allow
+    # networks that block Android's validation service after a grace period.
+    active_since = None
+    for _ in range(90):
+        state = adb("shell", "dumpsys", "connectivity", required=False)
+        active = re.search(r"Active default network:\s*(\d+)", state)
+        if active:
+            active_since = active_since or time.monotonic()
+            marker = "NetworkAgentInfo{network{" + active[1] + "}"
+            if any(marker in line and "IS_VALIDATED" in line for line in state.splitlines()):
+                break
+            if time.monotonic() - active_since >= 10:
+                break
+        else:
+            active_since = None
+        time.sleep(1)
+    else:
+        check(active_since is not None, "Emulator has no default network")
+
+
+def transfer_reverse_image(adb, png):
+    # Windows adb can truncate binary shell stdin. Decode ASCII in the test app's sandbox.
+    adb("shell", "-T", f"run-as {PACKAGE} sh -c 'base64 -d > reverse-input'",
+        stdin=base64.b64encode(png), label="transfer reverse test image")
+    digest = adb("shell", "run-as", PACKAGE, "sha256sum", "reverse-input",
+                 label="verify reverse test image").partition(" ")[0]
+    check(digest == hashlib.sha256(png).hexdigest(), "Incomplete reverse test image transfer")
+
+
+def execute(work, env, index, target_keys=None, concurrency=3, revision="unknown", apk_hash="unknown",
+            reverse_image=None, endpoint=None, checks=None):
     selected_indices = {n for n, src in enumerate(index) if not target_keys or src["key"] in target_keys}
     check(selected_indices, "No matching plugin keys")
     name = "ParkSuite" + os.urandom(6).hex()
@@ -271,14 +309,24 @@ def execute(work, env, index, target_keys=None, concurrency=3, revision="unknown
         check("Success" in adb("install", "--no-incremental", APK, label="adb install"), "Installation failed")
         check(SUITE in adb("shell", "pm", "list", "instrumentation", label="pm list instrumentation"),
               "Missing instrumentation")
+        wait_for_network(adb)
         print(f"Running isolated Android suite ({len(selected_indices)}/{len(index)} plugins, concurrency={concurrency})",
               flush=True)
         started = datetime.now(timezone.utc).isoformat(timespec="seconds")
         rows = {}
         cmd = [ADB, "-s", serial, "shell", "am", "instrument", "-w", "-r",
                "-e", "adult", "yes", "-e", "concurrency", str(concurrency)]
+        if reverse_image is not None:
+            transfer_reverse_image(adb, reverse_image)
+            cmd += ["-e", "reverseImage", "yes"]
         if target_keys:
             cmd += ["-e", "keys", ",".join(sorted(target_keys))]
+        if endpoint or checks:
+            cmd += ["-e", "parkReadOnlyDiagnostics", "yes"]
+            if endpoint:
+                cmd += ["-e", "endpoint", endpoint]
+            if checks:
+                cmd += ["-e", "checks", checks]
         cmd.append(SUITE)
         proc = sp.Popen(cmd, stdout=sp.PIPE, stderr=sp.PIPE, creationflags=HIDDEN)
         watchdog = threading.Timer(3600, proc.kill)
@@ -308,7 +356,12 @@ def execute(work, env, index, target_keys=None, concurrency=3, revision="unknown
                 print(f"--- am instrument stderr ---\n{tail_lines(err_bytes)}", file=sys.stderr, flush=True)
             reason = f" ({abort_reason})" if abort_reason else ""
             raise RuntimeError(f"Instrumentation aborted{reason}")
-        if target_keys:
+        check(rows.keys() == selected_indices, "Incomplete run")
+        if reverse_image is not None:
+            # An older --skip-build APK can ignore the new argument and run the demo instead.
+            adb("shell", "run-as", PACKAGE, "test", "!", "-e", "reverse-input",
+                label="confirm image consumption (rebuild the test APK if stale)")
+        if target_keys or endpoint or checks:
             counts = Counter(classification(row) for row in rows.values())
             print("Filtered run (report not overwritten):", dict(counts), flush=True)
             return int(counts["待复查"] > 0)
@@ -331,9 +384,13 @@ def execute(work, env, index, target_keys=None, concurrency=3, revision="unknown
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--endpoint", help="Check one manifest endpoint key using the in-app diagnostic runner")
+    parser.add_argument("--checks", help="Comma-separated in-app diagnostic checks (no uploads)")
     parser.add_argument("--keys", help="Comma-separated plugin keys to test (does not overwrite site-report.md)")
     parser.add_argument("--only-review", action="store_true",
                         help="Re-run only plugins currently marked 待复查 in tests/site-report.md")
+    parser.add_argument("--reverse-image", type=Path, metavar="PNG",
+                        help="Upload a re-encoded test PNG to reverse-search plugins only (all or --keys subset)")
     parser.add_argument("--skip-build", action="store_true",
                         help="Reuse existing debug .sitetests APK after verifying manifest/script parity")
     parser.add_argument("--concurrency", type=int, default=3,
@@ -344,6 +401,20 @@ def parse_args(argv=None):
 def main(argv=None):
     args = parse_args(argv)
     check(1 <= args.concurrency <= 4, "--concurrency must be between 1 and 4")
+    if args.endpoint is not None or args.checks is not None:
+        check(args.endpoint != "" and args.checks != "", "Empty diagnostic selection")
+        check(args.reverse_image is None, "Diagnostic checks never upload images")
+        check(not args.endpoint or re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", args.endpoint), "Invalid endpoint")
+        check(not args.checks or (len(args.checks.split(",")) <= 32 and
+              set(args.checks.split(",")) <= STEP_SET - {"manifest", "account", "entry", "runner", "targets", "resolve"}),
+              "Unknown check")
+    reverse_image = None
+    if args.reverse_image is not None:
+        check(not args.only_review, "--reverse-image cannot be combined with --only-review")
+        with args.reverse_image.open("rb") as src:
+            reverse_image = src.read(16 * 1024 * 1024 + 1)
+        check(len(reverse_image) <= 16 * 1024 * 1024 and reverse_image.startswith(b"\x89PNG\r\n\x1a\n"),
+              "Expected a PNG up to 16 MiB")
     env = os.environ.copy()
     check(SDK.is_absolute() and ADB.is_file(), "Set ANDROID_HOME")
     env["ANDROID_HOME"] = str(SDK)
@@ -352,15 +423,26 @@ def main(argv=None):
         env.setdefault("LIBCLANG_PATH", str(local_clang))
     print("Verifying existing APK" if args.skip_build else "Building site test APK", flush=True)
     index = build(env, skip_build=args.skip_build)
+    if args.skip_build and (args.endpoint or args.checks):
+        # A legacy test APK ignores the new arguments and could run the regular upload suite.
+        with ZipFile(APK) as apk:
+            check(any(b"parkReadOnlyDiagnostics" in apk.read(name) for name in apk.namelist()
+                      if re.fullmatch(r"classes[0-9]*\.dex", name)), "Stale diagnostics APK; rebuild required")
     target_keys = None
     if args.only_review:
         target_keys = set(review_keys_from_report())
         if not target_keys:
             print("No 待复查 entries in tests/site-report.md", flush=True)
             return 0
-    if args.keys:
+    if args.keys is not None:
         explicit = {k.strip() for k in args.keys.split(",") if k.strip()}
+        check(explicit, "Empty plugin selection")
         target_keys = explicit if target_keys is None else (target_keys | explicit)
+    if reverse_image is not None:
+        reverse_keys = {row["key"] for row in index if row.get("reverseSearchCategory")}
+        if target_keys is None:
+            target_keys = reverse_keys
+        check(target_keys and target_keys <= reverse_keys, "Select reverse-search plugins only")
     if target_keys:
         known = {row["key"] for row in index}
         unknown = sorted(target_keys - known)
@@ -371,7 +453,8 @@ def main(argv=None):
     folder = Path(tempfile.mkdtemp(prefix="park-avd-", dir=ROOT / "test"))
     try:
         return execute(folder, env, index, target_keys=target_keys,
-                       concurrency=args.concurrency, revision=revision, apk_hash=apk_hash)
+                       concurrency=args.concurrency, revision=revision, apk_hash=apk_hash,
+                       reverse_image=reverse_image, endpoint=args.endpoint, checks=args.checks)
     finally:
         for attempt in range(6):
             try:

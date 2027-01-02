@@ -31,6 +31,7 @@ const XML: &str = r#"
       <arg name="TrackId" type="o" direction="in"/>
       <arg name="Position" type="x" direction="in"/>
     </method>
+    <signal name="Seeked"><arg name="Position" type="x"/></signal>
     <property name="PlaybackStatus" type="s" access="read"/>
     <property name="LoopStatus" type="s" access="read"/>
     <property name="Rate" type="d" access="read"/>
@@ -62,7 +63,11 @@ pub(super) struct Hooks {
     pub seek_absolute: Rc<dyn Fn(i64)>,
     pub playback_status: Rc<dyn Fn() -> String>,
     pub position: Rc<dyn Fn() -> i64>,
+    pub rate: Rc<dyn Fn() -> f64>,
+    pub volume: Rc<dyn Fn() -> f64>,
     pub metadata: Rc<dyn Fn() -> glib::Variant>,
+    pub can_seek: Rc<dyn Fn() -> bool>,
+    pub track: glib::variant::ObjectPath,
     pub can_go_next: Rc<dyn Fn() -> bool>,
     pub can_go_previous: Rc<dyn Fn() -> bool>,
 }
@@ -70,6 +75,38 @@ pub(super) struct Hooks {
 pub(super) struct Mpris {
     owner: Option<gio::OwnerId>,
     registrations: Rc<RefCell<Vec<(gio::DBusConnection, gio::RegistrationId)>>>,
+}
+
+impl Mpris {
+    pub(super) fn seeked(&self, micros: i64) {
+        if let Some((connection, _)) = self.registrations.borrow().first() {
+            let _ = connection.emit_signal(None, OBJECT_PATH, "org.mpris.MediaPlayer2.Player",
+                "Seeked", Some(&(micros,).to_variant()));
+        }
+    }
+    pub(super) fn changed(&self, status: &str, rate: f64, volume: f64, can_seek: bool) {
+        let registrations = self.registrations.borrow();
+        let Some((connection, _)) = registrations.first() else {
+            return;
+        };
+        let properties = glib::VariantDict::new(None);
+        properties.insert("PlaybackStatus", status);
+        properties.insert("Rate", rate);
+        properties.insert("Volume", volume);
+        properties.insert("CanSeek", can_seek);
+        let body = glib::Variant::tuple_from_iter([
+            "org.mpris.MediaPlayer2.Player".to_variant(),
+            properties.end(),
+            Vec::<String>::new().to_variant(),
+        ]);
+        let _ = connection.emit_signal(
+            None,
+            OBJECT_PATH,
+            "org.freedesktop.DBus.Properties",
+            "PropertiesChanged",
+            Some(&body),
+        );
+    }
 }
 
 impl Drop for Mpris {
@@ -113,14 +150,16 @@ pub(super) fn start(hooks: Hooks) -> Option<Rc<Mpris>> {
             let root_hooks = hooks_for_owner.clone();
             let root_registration = connection
                 .register_object(OBJECT_PATH, &root_for_owner)
-                .method_call(move |_connection, _sender, _path, _interface, method, _params, invocation| {
-                    match method {
-                        "Raise" | "Quit" => empty_reply(invocation),
-                        _ => unsupported(invocation, method),
-                    }
-                })
-                .property(move |_connection, _sender, _path, _interface, property| {
-                    match property {
+                .method_call(
+                    move |_connection, _sender, _path, _interface, method, _params, invocation| {
+                        match method {
+                            "Raise" | "Quit" => empty_reply(invocation),
+                            _ => unsupported(invocation, method),
+                        }
+                    },
+                )
+                .property(
+                    move |_connection, _sender, _path, _interface, property| match property {
                         "CanQuit" | "CanRaise" | "HasTrackList" => false.to_variant(),
                         "Identity" => "HentaiPark".to_variant(),
                         "DesktopEntry" => "hentai-park".to_variant(),
@@ -128,8 +167,8 @@ pub(super) fn start(hooks: Hooks) -> Option<Rc<Mpris>> {
                             Vec::<String>::new().to_variant()
                         }
                         _ => false.to_variant(),
-                    }
-                })
+                    },
+                )
                 .build();
             if let Ok(registration) = root_registration {
                 registrations_for_owner
@@ -140,46 +179,56 @@ pub(super) fn start(hooks: Hooks) -> Option<Rc<Mpris>> {
             let player_hooks = root_hooks;
             let player_registration = connection
                 .register_object(OBJECT_PATH, &player_for_owner)
-                .method_call(move |_connection, _sender, _path, _interface, method, params, invocation| {
-                    match method {
-                        "Next" => (player_hooks.next)(),
-                        "Previous" => (player_hooks.previous)(),
-                        "Pause" => (player_hooks.pause)(),
-                        "PlayPause" => (player_hooks.play_pause)(),
-                        "Stop" => (player_hooks.stop)(),
-                        "Play" => (player_hooks.play)(),
-                        "Seek" => {
-                            if let Some((offset,)) = params.get::<(i64,)>() {
-                                (player_hooks.seek_relative)(offset);
-                            } else {
-                                return unsupported(invocation, method);
+                .method_call(
+                    move |_connection, _sender, _path, _interface, method, params, invocation| {
+                        match method {
+                            "Next" => (player_hooks.next)(),
+                            "Previous" => (player_hooks.previous)(),
+                            "Pause" => (player_hooks.pause)(),
+                            "PlayPause" => (player_hooks.play_pause)(),
+                            "Stop" => (player_hooks.stop)(),
+                            "Play" => (player_hooks.play)(),
+                            "Seek" => {
+                                if let Some((offset,)) = params.get::<(i64,)>() {
+                                    (player_hooks.seek_relative)(offset);
+                                } else {
+                                    return unsupported(invocation, method);
+                                }
                             }
-                        }
-                        "SetPosition" => {
-                            if let Some((_, position)) = params.get::<(glib::Variant, i64)>() {
-                                (player_hooks.seek_absolute)(position);
-                            } else {
-                                return unsupported(invocation, method);
+                            "SetPosition" => {
+                                if let Some((track, position)) =
+                                    params.get::<(glib::variant::ObjectPath, i64)>()
+                                {
+                                    if track == player_hooks.track && position >= 0 {
+                                        (player_hooks.seek_absolute)(position);
+                                    }
+                                } else {
+                                    return unsupported(invocation, method);
+                                }
                             }
+                            _ => return unsupported(invocation, method),
                         }
-                        _ => return unsupported(invocation, method),
-                    }
-                    empty_reply(invocation);
-                })
-                .property(move |_connection, _sender, _path, _interface, property| {
-                    match property {
+                        empty_reply(invocation);
+                    },
+                )
+                .property(
+                    move |_connection, _sender, _path, _interface, property| match property {
                         "PlaybackStatus" => (player_hooks.playback_status)().to_variant(),
                         "LoopStatus" => "None".to_variant(),
-                        "Rate" | "MinimumRate" | "MaximumRate" | "Volume" => 1.0_f64.to_variant(),
+                        "Rate" => (player_hooks.rate)().to_variant(),
+                        "Volume" => (player_hooks.volume)().to_variant(),
+                        "MinimumRate" => 0.5_f64.to_variant(),
+                        "MaximumRate" => 2.0_f64.to_variant(),
                         "Shuffle" => false.to_variant(),
                         "Metadata" => (player_hooks.metadata)(),
                         "Position" => (player_hooks.position)().to_variant(),
                         "CanGoNext" => (player_hooks.can_go_next)().to_variant(),
                         "CanGoPrevious" => (player_hooks.can_go_previous)().to_variant(),
-                        "CanPlay" | "CanPause" | "CanSeek" | "CanControl" => true.to_variant(),
+                        "CanSeek" => (player_hooks.can_seek)().to_variant(),
+                        "CanPlay" | "CanPause" | "CanControl" => true.to_variant(),
                         _ => false.to_variant(),
-                    }
-                })
+                    },
+                )
                 .build();
             if let Ok(registration) = player_registration {
                 registrations_for_owner

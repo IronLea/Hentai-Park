@@ -28,7 +28,9 @@ public sealed class AppHost
     public WebViewJsEngine JsEngine { get; private set; } = null!;
     public SourceManager Sources { get; private set; } = null!;
     public SubscriptionChecks Subscriptions { get; private set; } = null!;
+    internal LibraryChecks LibraryUpdates { get; private set; } = null!;
     public WindowsNotifications Notifications { get; private set; } = null!;
+    internal Park.Native.Bindings.SourceService? TextService { get; private set; }
     public TavernModelService TavernModels { get; private set; } = null!;
     public DesktopShutdown Shutdown { get; private set; } = null!;
 
@@ -47,6 +49,7 @@ public sealed class AppHost
         await Database.InitializeAsync();
         await AppLog.Instance.InitializeAsync();
         await AppSettings.Instance.LoadAsync();
+        HttpProxy.InitializeDoh();
         L.Initialize(AppSettings.Instance.Language);
         RebuildBlockEngine();
 
@@ -57,8 +60,6 @@ public sealed class AppHost
             if (domain == SettingsDomain.Filter)
                 RebuildBlockEngine();
         };
-
-        Library = new LibraryStore(Database);
 
         Downloads = new DownloadCoordinator(Database);
         Cookies = new SourceCookieStore();
@@ -72,26 +73,38 @@ public sealed class AppHost
             onPersist: (key, storeObj, flush) => Sources.HandleRuntimePersistAsync(key, storeObj, flush));
 
         Sources = new SourceManager(JsEngine, Http, Cookies);
+        Library = new LibraryStore(Database, key => Sources.GetSource(key)?.Manifest.Type);
         // 图片默认请求头和解密参数只存在于插件真实清单，静态站点索引不包含这些字段。
         Images = new ImagePipeline(Http, Sources.ReadImageManifestAsync);
         Images.BrowserImage = (source, uri, headers, ct) =>
             JsEngine.ReadBrowserImageAsync(source, uri, headers, Sources.HostWindowHandle, ct);
         await Sources.InitializeAsync();
         Notifications = new WindowsNotifications();
-        TavernModels = new TavernModelService();
+        // Translation and Tavern share the network runtime, with separate request credentials.
+        try
+        {
+            var polyfillsPath = Path.Combine(AppPaths.AssetsRoot, "runtime", "polyfills.js");
+            var polyfills = File.Exists(polyfillsPath) ? File.ReadAllText(polyfillsPath) : string.Empty;
+            TextService = new Park.Native.Bindings.SourceService(AppPaths.DataRoot, AppPaths.CacheDir,
+                polyfills, HttpProxy.Instance, Park.Native.WindowsTrust.Roots());
+        }
+        catch { TextService = null; }
+        TavernModels = new TavernModelService(TextService);
+        LibraryUpdates = new LibraryChecks(Library, Sources, Downloads);
         Subscriptions = new SubscriptionChecks(Database, Sources);
         Subscriptions.ExplicitChanged += Notifications.ShowSubscriptionUpdate;
         Subscriptions.Start();
         Backups = new BackupService(Library,Sources.BackupRegistry,
             async () => {
                 await LiveCaptures.SuspendAsync();
-                await Subscriptions.StopAsync();
+                await Task.WhenAll(Subscriptions.StopAsync(), LibraryUpdates.StopAsync());
                 await JsEngine.SuspendAsync();
                 await Sources.WaitForWritesAsync();
             }, () => {
                 JsEngine.Resume();
                 LiveCaptures.Resume();
                 Subscriptions.Start();
+                LibraryUpdates.Start();
             },async () => {
                 await Cookies.LoadAllAsync();
                 await Sources.ReloadStateAsync();
@@ -100,12 +113,20 @@ public sealed class AppHost
             },Sources.WaitForWritesAsync);
 
         Downloads.ExecuteAdapter = ExecuteComicDownloadAsync;
+        Downloads.ExecuteNative = (work,token) => Sources.NativeOperationAsync(work.Source,(service,request) =>
+        {
+            var settings = AppSettings.Instance;
+            using var store = Park.Native.Bindings.ProgressStore.OpenWindowsDatabase(AppPaths.DatabaseFile);
+            return service.RunDownload(store,work.Source,work.Id,(uint)settings.DownloadSiteConcurrency,
+                (uint)settings.DownloadTaskConcurrency,(uint)settings.DownloadConcurrency,request);
+        },token);
         Downloads.ResolveGame = async (key, token) =>
         {
             using var menu = await Sources.GameMenuAsync(key.Source,key.Work,token);
             return await Sources.ResolveGameAsync(menu,key.Edition,key.Channel,null,token);
         };
         await Downloads.LoadFromDatabaseAsync();
+        LibraryUpdates.Start();
 
         Shutdown = new DesktopShutdown(
             prepare: async () =>
@@ -113,10 +134,9 @@ public sealed class AppHost
                 await LiveCaptures.SuspendAsync();
                 await Downloads.SuspendAllAsync();
                 await Backups.SuspendAsync();
-                await Subscriptions.StopAsync();
+                await Task.WhenAll(Subscriptions.StopAsync(), LibraryUpdates.StopAsync());
                 await JsEngine.SuspendAsync();
             },
-            detach: () => Task.CompletedTask,
             flush: async () =>
             {
                 await Library.FlushAsync();
@@ -126,7 +146,7 @@ public sealed class AppHost
             {
                 await JsEngine.DisposeAsync();
                 Notifications.Dispose();
-                TavernModels.Dispose();
+                TextService?.Dispose();
                 Downloads.CloseGameStore();
                 Http.Dispose();
                 await Database.DisposeAsync();
@@ -135,6 +155,7 @@ public sealed class AppHost
             {
                 JsEngine.Resume();
                 Subscriptions.Start();
+                LibraryUpdates.Start();
                 LiveCaptures.Resume();
                 Backups.Resume();
                 Downloads.ResumeAll();
@@ -153,7 +174,21 @@ public sealed class AppHost
     private void RebuildBlockEngine()
     {
         var settings = AppSettings.Instance;
-        CurrentBlockEngine = new BlockRuleEngine(settings.BlockedTags, works: settings.BlockedIdentities(false), authors: settings.BlockedIdentities(true));
+        var presets = settings.BlockPresets;
+        var hasActivePresets = presets.Any(pair =>
+            pair.Value is System.Text.Json.Nodes.JsonObject cfg &&
+            cfg["on"] is System.Text.Json.Nodes.JsonValue on &&
+            on.TryGetValue<bool>(out var enabled) && enabled);
+        Func<string, string[], bool>? presetMatch = null;
+        if (hasActivePresets)
+        {
+            var rules = new Park.Native.Bindings.ContentFilter(System.Text.Json.JsonSerializer.Serialize(new { blockPresets = presets }));
+            presetMatch = (title, tags) => rules.FirstMatch(title, tags) is not null;
+        }
+        CurrentBlockEngine = new BlockRuleEngine(settings.BlockedTags, works: settings.BlockedIdentities(false), authors: settings.BlockedIdentities(true))
+        {
+            PresetMatch = presetMatch
+        };
     }
 
     private async Task ExecuteComicDownloadAsync(DownloadTaskItem task, int pageConcurrency, CancellationToken ct)
@@ -167,7 +202,7 @@ public sealed class AppHost
         var missing = pages.Where(page => ImagePipeline.NeedsComicPageTransform(page) || extensions[page.Index] == null).ToArray();
         task.TotalUnits = pages.Count;
         task.CompletedUnits = pages.Count - missing.Length;
-        Downloads.NotifyProgress();
+        Downloads.NotifyProgress(task);
 
         // Atomic pending.json before page downloads, published to pages.json upon full completion per DEVELOPMENT.md
         var pendingPath = Path.Combine(task.DirectoryPath, "pending.json");
@@ -188,7 +223,7 @@ public sealed class AppHost
                 await AppPaths.WriteFileAtomicAsync(path, bytes, linkedCts.Token);
                 extensions[page.Index] = extension;
                 task.MarkUnitCompleted();
-                Downloads.NotifyProgress();
+                Downloads.NotifyProgress(task);
             }
             catch
             {

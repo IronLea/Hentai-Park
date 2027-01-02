@@ -6,7 +6,6 @@ use crate::{
     cookies::{self, Files},
     recovery::{valid_key, Partition},
 };
-use flate2::read::MultiGzDecoder;
 use rusqlite::{params, Transaction};
 use serde_json::{json, Value};
 use std::{
@@ -17,6 +16,62 @@ use std::{
 use url::Url;
 
 pub struct DecodedBackup(Value);
+
+// Early Web archives wrote milliseconds to the native section and kept
+// novel offsets only in the accompanying Web section. Native archives never
+// need this conversion. Never infer a unit from the magnitude of a position.
+fn upgrade_web_library(data: &mut Value) {
+    if data.get("webLibraryVersion").is_some()
+        || data
+            .pointer("/webBackup/manifest/format")
+            .and_then(Value::as_str)
+            != Some("hentai-park-web-backup")
+    {
+        return;
+    }
+    let mut library = data["library"].take();
+    let offsets: BTreeMap<_, _> = data["webBackup"]["chapters"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|c| {
+            Some((
+                (
+                    c["source"].as_str()?,
+                    c["work_id"].as_str()?,
+                    c["chapter_id"].as_str()?,
+                ),
+                c["text_offset"].as_u64()?,
+            ))
+        })
+        .collect();
+    for section in ["chapters", "history"] {
+        for row in library
+            .get_mut(section)
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+        {
+            for key in ["position", "duration"] {
+                if let Some(ms) = row[key].as_u64() {
+                    row[key] = Value::from(ms.saturating_add(500) / 1000);
+                }
+            }
+            if section == "chapters" && row["lastPage"].is_null() {
+                if let (Some(src), Some(work), Some(chapter)) = (
+                    row["source"].as_str(),
+                    row["workId"].as_str(),
+                    row["chapterId"].as_str(),
+                ) {
+                    if let Some(&offset) = offsets.get(&(src, work, chapter)) {
+                        row["lastPage"] = Value::from(offset);
+                    }
+                }
+            }
+        }
+    }
+    data["library"] = library;
+}
 
 impl DecodedBackup {
     /// 在取得恢复锁之前完成身份认证，错误密码不会触碰书库或会话。
@@ -35,7 +90,7 @@ impl DecodedBackup {
             return Err(Error::Cancelled);
         }
         let compressed = CancelRead::new(stream, &cancelled);
-        let decoded = CancelRead::new(MultiGzDecoder::new(compressed), &cancelled);
+        let decoded = CancelRead::new(super::envelope::decode(compressed), &cancelled);
         let parsed = serde_json::from_reader(std::io::BufReader::new(decoded));
         if cancelled() {
             return Err(Error::Cancelled);
@@ -44,8 +99,8 @@ impl DecodedBackup {
         if data["format"] != "parkbak" || data["version"].as_i64() != Some(1) {
             return Err(Error::Invalid);
         }
-        // Older Windows v1 archives labelled locally imported scripts as URL
-        // sources with an empty address. Preserve their settings and ordering
+        // Local script imports can be recorded as URL sources with an empty
+        // address. Preserve their settings and ordering in the archive
         // without advertising an install/update URL to any consumer.
         if let Some(rows) = data
             .pointer_mut("/sources/sources")
@@ -60,7 +115,43 @@ impl DecodedBackup {
                 }
             }
         }
+        upgrade_web_library(&mut data);
         Ok(Self(data))
+    }
+
+    /// Section presence only. Never expose values, paths, cookies, or account identifiers.
+    pub fn contents(&self) -> Result<BackupContents> {
+        let data = &self.0;
+        let sites = &data["sources"];
+        // Check both maps even if the first one already contains sessions.
+        // Reject malformed section containers before offering a restore.
+        for section in [sites, &data["settings"], &data["library"], &data["subscriptions"], &data["tavern"]] {
+            if !section.is_null() && !section.is_object() {
+                return Err(Error::Invalid);
+            }
+        }
+        if !data["readingNotes"].is_null() && !data["readingNotes"].is_array() {
+            return Err(Error::Invalid);
+        }
+        let present = |field: &Value| -> Result<bool> {
+            if field.is_null() {
+                return Ok(false);
+            }
+            Ok(!field.as_object().ok_or(Error::Invalid)?.is_empty())
+        };
+        let cookies = present(&sites["cookies"])?;
+        let accounts = present(&sites["data"])?;
+        let credentials = cookies || accounts;
+        let library = !data["library"].is_null();
+        let settings = !data["settings"].is_null();
+        let sources = !sites.is_null();
+        let notes = !data["readingNotes"].is_null();
+        let subscriptions = !data["subscriptions"].is_null();
+        let tavern = !data["tavern"].is_null();
+        if !(library || settings || sources || notes || subscriptions || tavern) {
+            return Err(Error::Invalid);
+        }
+        Ok(BackupContents { library, settings, sources, notes, subscriptions, tavern, credentials })
     }
 
     pub fn portable(
@@ -74,6 +165,16 @@ impl DecodedBackup {
     pub fn desktop(self, root: &Path, installed: &Object) -> Result<Import> {
         super::desktop::plan_desktop(root, self.0, installed)
     }
+}
+
+pub struct BackupContents {
+    pub library: bool,
+    pub settings: bool,
+    pub sources: bool,
+    pub notes: bool,
+    pub subscriptions: bool,
+    pub tavern: bool,
+    pub credentials: bool,
 }
 
 pub struct Import {
@@ -108,7 +209,7 @@ fn notes(root: &Path, incoming: &Value) -> Result<Value> {
     }
     Ok(result.into_values().collect::<Vec<_>>().into())
 }
-pub(super) fn metadata(row: &Value) -> Result<&str> {
+fn metadata_fields(row: &Value) -> Result<&str> {
     let key = required(row, "key")?;
     if !valid_key(key)
         || !row["enabled"].is_null() && !row["enabled"].is_boolean()
@@ -117,6 +218,10 @@ pub(super) fn metadata(row: &Value) -> Result<&str> {
     {
         return Err(Error::Invalid);
     }
+    Ok(key)
+}
+pub(super) fn metadata(row: &Value) -> Result<&str> {
+    let key = metadata_fields(row)?;
     if row["origin"] == "url" {
         let u = Url::parse(required(row, "url")?).map_err(|_| Error::Invalid)?;
         if !matches!(u.scheme(), "http" | "https")
@@ -187,7 +292,7 @@ impl Import {
         };
         if !data["settings"].is_null() {
             let mut incoming = object(Some(data["settings"].take()))?;
-            super::desktop::portable_theme(&mut incoming)?;
+            super::desktop::normalize_imported_settings(&mut incoming)?;
             if !incoming
                 .iter()
                 .all(|(k, v)| park_domain::settings::valid(k, v))
@@ -228,7 +333,16 @@ impl Import {
             .as_array()
             .ok_or(Error::Invalid)?
         {
-            installed.insert(metadata(row)?.to_owned(), row.clone());
+            // File imports have no update URL. Keep the installed origin intact:
+            // removing it would make the registry treat a local script as official.
+            let local_file =
+                row["origin"] == "url" && row["url"] == "" && row["repositoryUrl"].is_null();
+            let key = if local_file {
+                metadata_fields(row)?
+            } else {
+                metadata(row)?
+            };
+            installed.insert(key.to_owned(), row.clone());
         }
         let mut removed = BTreeSet::new();
         for list in [registry.get("removedOfficial"), data.get("removedOfficial")]
@@ -250,6 +364,11 @@ impl Import {
             incoming.insert(key.to_owned(), row.clone());
             if let Some(current) = installed.get_mut(key) {
                 current["enabled"] = json!(row["enabled"] != false);
+                // 恢复的配置与会话可能不同，本机检测结果不能代表恢复后的状态。
+                if let Some(site) = current.as_object_mut() {
+                    site.remove("availability");
+                    site.remove("disabledByCheck");
+                }
                 if !row["order"].is_null() {
                     current["order"] = row["order"].clone();
                 }

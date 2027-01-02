@@ -2,8 +2,20 @@ import Foundation
 #if os(macOS) || os(iOS)
 import Security
 
+// 核心在进程内保留已安装的密钥。多窗口和后台任务只需成功初始化一次，失败后允许重试。
+private actor PrivateStorage {
+    static let shared = PrivateStorage()
+    private var ready = false
+
+    func open() throws {
+        guard !ready else { return }
+        try setPrivateStorageKey(key: loadPrivateStorageKey())
+        ready = true
+    }
+}
+
 // 系统备份不可迁移本机密钥。首次解锁后允许后台订阅和下载读取站点状态。
-private func openPrivateStorage() throws {
+private func loadPrivateStorageKey() throws -> Data {
     let account: [String: Any] = [
         kSecClass as String: kSecClassGenericPassword,
         kSecAttrService as String: (Bundle.main.bundleIdentifier ?? "ParkCore") + ".site-storage",
@@ -18,19 +30,21 @@ private func openPrivateStorage() throws {
         guard SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes) == errSecSuccess else {
             throw CocoaError(.fileWriteUnknown)
         }
+        let key = Data(bytes)
         var record = account
-        record[kSecValueData as String] = Data(bytes)
+        record[kSecValueData as String] = key
         record[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
         status = SecItemAdd(record as CFDictionary, nil)
-        // 并发窗口可能已抢先写入，重新读取获胜的那一份，绝不覆盖已有项。
-        if status == errSecSuccess || status == errSecDuplicateItem {
+        if status == errSecSuccess { return key }
+        // 其他进程可能已抢先写入，仅读取获胜的那一份，绝不覆盖已有项。
+        if status == errSecDuplicateItem {
             status = SecItemCopyMatching(query as CFDictionary, &item)
         }
     }
     guard status == errSecSuccess, let key = item as? Data else {
         throw NSError(domain: NSOSStatusErrorDomain, code: Int(status))
     }
-    try setPrivateStorageKey(key: key)
+    return key
 }
 #endif
 
@@ -79,7 +93,12 @@ public enum DataSavingMode: String, Sendable {
     case off, standard, searchOnly = "super"
 
     public var showsHomeFeeds: Bool { self == .off }
+    public var loadsLibraryCovers: Bool { self == .off }
     public var searchOnlySources: Bool { self == .searchOnly }
+}
+
+public enum WindowCloseAction: String, CaseIterable, Sendable {
+    case ask, tray, exit
 }
 
 public struct LibraryPrivacy: Decodable, Sendable {
@@ -93,19 +112,31 @@ public struct LibraryPrivacy: Decodable, Sendable {
     public let language: String?
     public let themeMode: Int?
     public let seedColor: UInt32?
+    public let autoTranslateSearch: Bool?
     public let autoTranslateContent: Bool?
     public let subscriptionUpdateHours: Int?
     public let subscriptionNotifications: Bool?
     public let subscriptionNotificationPreview: Bool?
     public let homeCategories: [String]?
     public let homeDimension: String?
+    public let homePreferLatest: Bool?
+    public let showContinueShelf: Bool?
+    public let showHistoryTab: Bool?
     public let homeMedia: String?
     public let homeExpandedDomains, homeHiddenSources: [String]?
     public let dataSavingMode: String?
+    public let onlineSearchSuggestions: Bool?
     public var savingMode: DataSavingMode { DataSavingMode(rawValue: dataSavingMode ?? "") ?? .off }
     public let domainOrder: [String]?
+    public let hiddenDomains: [String]?
     public let autoSourceUpdates: Bool?
-    public let proxy: String?
+    public let closeAction: String?
+    public let closeToTray: Bool?
+
+    public var resolvedCloseAction: WindowCloseAction {
+        if let closeAction, let resolved = WindowCloseAction(rawValue: closeAction) { return resolved }
+        return closeToTray == true ? .tray : .ask
+    }
 
     public var subscriptionHours: Int {
         adultConfirmed == true ? max(0, subscriptionUpdateHours ?? 6) : 0
@@ -405,7 +436,7 @@ public actor ProgressSession {
         }
     }
     private struct Pending: Sendable {
-        let request: Request
+        let cancel: @Sendable () -> Void
         let join: @Sendable () async -> Void
     }
 
@@ -423,7 +454,7 @@ public actor ProgressSession {
     public static func open(directory: URL) async throws -> ProgressSession {
         let store = try await Task.detached {
             #if os(macOS) || os(iOS)
-            try openPrivateStorage()
+            try await PrivateStorage.shared.open()
             return try ProgressStore.openLibraryWithBrowser(supportDirectory: directory.path, browser: SiteCookieRecovery())
             #else
             return try ProgressStore.openLibrary(supportDirectory: directory.path)
@@ -457,6 +488,20 @@ public actor ProgressSession {
         try await preferences(LibraryPrivacy.self)
     }
 
+    public func verticalPlaybackMode() async throws -> String {
+        struct Mode: Decodable, Sendable { let verticalPlaybackMode: String? }
+        let value = try await preferences(Mode.self)
+        guard let mode = value.verticalPlaybackMode, ["standard", "immersive"].contains(mode) else { return "ask" }
+        return mode
+    }
+
+    public func setVerticalPlaybackMode(_ mode: String) async throws {
+        guard ["standard", "immersive", "ask"].contains(mode) else { throw CocoaError(.coderInvalidValue) }
+        try await run { store, _ in
+            try store.savePreference(name: "verticalPlaybackMode", json: "\"\(mode)\"")
+        }
+    }
+
     public func shortVideoLimits() async throws -> (preload: Int, retained: Int) {
         struct Limits: Decodable, Sendable { let shortVideoPreloadCount, shortVideoRetainedCount: Int? }
         let value = try await preferences(Limits.self)
@@ -479,18 +524,29 @@ public actor ProgressSession {
     public func clearCache(home: Bool) async throws {
         let cache = try FileManager.default.url(for: .cachesDirectory, in: .userDomainMask,
                                                appropriateFor: nil, create: true)
-        try await run { store, _ in try store.clearStorageCache(cacheDirectory: cache.path, home: home) }
+        let managed = SourceLibrary.persistentCache ?? cache
+        try await run { store, _ in try store.clearStorageCache(cacheDirectory: managed.path, home: home) }
     }
 
     public func deleteReadDownloads() async throws -> UInt64 {
         try await run { store, _ in try store.deleteReadDownloads() }
     }
 
-    public func comicReadingSettings(_ key: ChapterKey) async throws -> ComicReadingSettings {
+    public func defaultComicMode() async throws -> ComicReadingMode {
         let defaults = try await preferences(ComicDefaults.self)
+        return defaults.readerMode.flatMap(ComicReadingMode.init(rawValue:)) ?? .vertical
+    }
+
+    public func setDefaultComicMode(_ mode: ComicReadingMode) async throws {
+        try await run { store, _ in try store.savePreference(name: "readerMode", json: String(mode.rawValue)) }
+        await MainActor.run { NotificationCenter.default.post(name: .parkReaderModeChanged, object: nil) }
+    }
+
+    public func comicReadingSettings(_ key: ChapterKey) async throws -> ComicReadingSettings {
+        let defaultMode = try await defaultComicMode()
         let stored = try await run { store, _ in try store.readerMode(key: key) }
         return ComicReadingSettings(workMode: stored.flatMap(ComicReadingMode.init(rawValue:)),
-            defaultMode: defaults.readerMode.flatMap(ComicReadingMode.init(rawValue:)) ?? .vertical)
+            defaultMode: defaultMode)
     }
 
     public func setComicMode(_ key: ChapterKey, mode: ComicReadingMode?) async throws {
@@ -553,29 +609,15 @@ public actor ProgressSession {
     }
 
     public func setPrivacyPreference(_ name: String, enabled: Bool) async throws {
-        guard ["blurCovers", "secureScreen", "appLock", "subscriptionNotifications", "subscriptionNotificationPreview", "autoSourceUpdates"].contains(name) else {
+        guard ["showContinueShelf", "showHistoryTab", "blurCovers", "secureScreen", "appLock", "subscriptionNotifications", "subscriptionNotificationPreview", "autoSourceUpdates"].contains(name) else {
             throw CocoaError(.coderInvalidValue)
         }
         try await run { store, _ in try store.savePreference(name: name, json: enabled ? "true" : "false") }
     }
 
-    public static func proxySummary(_ value: String) -> String? {
-        guard !value.contains(where: { $0.isWhitespace || $0 == "\\" }),
-              let url = URLComponents(string: value.contains("://") ? value : "http://" + value),
-              ["http","https"].contains(url.scheme?.lowercased() ?? ""), url.user == nil, url.password == nil,
-              let host = url.host, !host.isEmpty, url.url != nil,
-              let port = url.port, (1...65535).contains(port),
-              url.path.isEmpty || url.path == "/", url.query == nil, url.fragment == nil else { return nil }
-        return host + ":" + String(port)
-    }
-
     public func setPreference(_ name: String, json: String) async throws {
-        guard ["language", "themeMode", "seedColor", "autoTranslateContent", "homeCategories", "domainOrder", "proxy", "appLockAfter", "subscriptionUpdateHours", "onboarded", "dataSavingMode"].contains(name) else {
+        guard ["language", "themeMode", "seedColor", "autoTranslateSearch", "autoTranslateContent", "homeCategories", "homePreferLatest", "domainOrder", "hiddenDomains", "appLockAfter", "subscriptionUpdateHours", "onboarded", "dataSavingMode", "onlineSearchSuggestions", "closeAction"].contains(name) else {
             throw CocoaError(.coderInvalidValue)
-        }
-        if name == "proxy" {
-            let value = try JSONDecoder().decode(String.self, from: Data(json.utf8))
-            guard value.isEmpty || Self.proxySummary(value) != nil else { throw CocoaError(.coderInvalidValue) }
         }
         try await run { store, _ in try store.savePreference(name: name, json: json) }
     }
@@ -606,14 +648,28 @@ public actor ProgressSession {
         try await run { store, _ in try store.libraryWorks() }
     }
 
+    public func librarySelection(_ keys: Set<LibraryWorkID>) async throws -> [LibraryWork] {
+        try await run { store, _ in
+            try store.librarySelection(keys: keys.map { DownloadTarget(source: $0.source, work: $0.work) })
+        }
+    }
+
     public func removeHistory(_ works: [LibraryWork]) async throws {
         let entries = works.compactMap { work -> HistoryPosition? in
             guard let time = work.historyMs else { return nil }
             return HistoryPosition(source: work.source, work: work.workId, chapterTitle: nil, pageCount: 0,
                                    position: nil, timeMs: time)
         }
-        try await run { store, _ in try store.removeHistoryPositions(entries: entries) }
-        await MainActor.run { NotificationCenter.default.post(name: .parkHistoryChanged, object: nil) }
+        let affected = Set(works.map(\.libraryID))
+        do {
+            guard !entries.isEmpty, entries.count == works.count else { throw StorageError.Conflict }
+            try await run { store, _ in try store.removeHistoryPositions(entries: entries) }
+        } catch StorageError.Conflict {
+            // Refresh every open shelf before asking for a new confirmation.
+            await MainActor.run { NotificationCenter.default.post(name: .parkHistoryChanged, object: affected) }
+            throw StorageError.Conflict
+        }
+        await MainActor.run { NotificationCenter.default.post(name: .parkHistoryChanged, object: affected) }
     }
 
     public func historyPositionsByWork() async throws -> [LibraryWorkID: HistoryPosition] {
@@ -706,6 +762,18 @@ public actor ProgressSession {
         try await run{store,_ in try store.savePreference(name:"downloadDisplay",json:mode=="grid" ? "\"grid\"" : "\"list\"")}
     }
 
+    public func saveShelfDisplay(_ options: ShelfPreferences, from original: ShelfPreferences) async throws {
+        var changes: [String: Any] = [:]
+        if original.gridColumns != options.gridColumns { changes["gridColumns"] = options.gridColumns }
+        if original.badgeSource != options.badgeSource { changes["badgeSource"] = options.badgeSource }
+        if original.badgeUnread != options.badgeUnread { changes["badgeUnread"] = options.badgeUnread }
+        if original.badgeDownloaded != options.badgeDownloaded { changes["badgeDownloaded"] = options.badgeDownloaded }
+        guard !changes.isEmpty else { return }
+        let encoded = String(decoding: try JSONSerialization.data(withJSONObject: changes), as: UTF8.self)
+        try await run { store, _ in try store.saveShelfPreferences(json: encoded) }
+        await Self.favoritesChanged([])
+    }
+
     public func setShelfGrid(_ enabled: Bool) async throws {
         try await run { store, _ in
             try store.savePreference(name: "libraryDisplay", json: enabled ? "\"grid\"" : "\"list\"")
@@ -718,9 +786,15 @@ public actor ProgressSession {
         try await run { store, _ in try store.saveShelfPreferences(json: encoded) }
     }
 
-    public func favoriteStats() async throws -> [String: FavoriteCardInfo] {
+    public func favoriteStats(_ selection: Set<LibraryWorkID>? = nil) async throws -> [String: FavoriteCardInfo] {
         try await run { store, _ in
-            try JSONDecoder().decode([String: FavoriteCardInfo].self, from: Data(try store.favoriteCardStats().utf8))
+            let json: String
+            if let selection {
+                json = try store.favoriteCardSelection(keys: selection.map { FavoriteIdentity(source: $0.source, work: $0.work) })
+            } else {
+                json = try store.favoriteCardStats()
+            }
+            return try JSONDecoder().decode([String: FavoriteCardInfo].self, from: Data(json.utf8))
         }
     }
 
@@ -818,12 +892,24 @@ public actor ProgressSession {
         }
     }
     /// Call only after the selected comic page or novel anchor was actually displayed.
-    public func turnReaderPage(_ turn:PageTurn) async throws -> ChapterProgress {
+    public func turnReaderPage(_ turn:PageTurn, finished: Bool? = nil) async throws -> ReaderPageResult {
         guard let store else{throw CancellationError()}
         let access=try await authorPlaylistPermission(), request=Request()
         return try await withTaskCancellationHandler {
-            try await AuthorPlaylistFiles.shared.commitReaderTurn(turn,store:store,root:directory,permission:access,request:request)
+            try await AuthorPlaylistFiles.shared.commitReaderTurn(turn,store:store,root:directory,permission:access,request:request,finished:finished)
         } onCancel:{request.cancel()}
+    }
+
+    /// A departing reader may finish an accepted position even after its window
+    /// closes. Retain only the store and the original privacy generation.
+    public func novelPageWriter() async throws -> @Sendable (PageTurn, Bool) async throws -> ReaderPageResult {
+        guard let store else { throw CancellationError() }
+        let root = directory
+        let permission = try await authorPlaylistPermission()
+        return { turn, markRead in
+            try await AuthorPlaylistFiles.shared.commitReaderTurn(
+                turn, store: store, root: root, permission: permission, request: Request(), markRead: markRead)
+        }
     }
 
     public func turnPage(_ turn: PageTurn) async throws -> ChapterProgress {
@@ -850,17 +936,22 @@ public actor ProgressSession {
 
     func run<T: Sendable>(request: Request = Request(), _ operation: @escaping @Sendable (ProgressStore, Request) throws -> T) async throws -> T {
         guard let store else { throw CancellationError() }
+        return try await runSessionTask(request: request) { try operation(store, request) }
+    }
+
+    func runSessionTask<T: Sendable>(request: Request? = nil,
+                                     _ operation: @escaping @Sendable () async throws -> T) async throws -> T {
+        guard store != nil else { throw CancellationError() }
         try Task.checkCancellation()
         let id = UUID()
-        let task = Task.detached { try operation(store, request) }
-        pending[id] = Pending(request: request, join: { _ = await task.result })
+        let task = Task.detached { try await operation() }
+        let cancel: @Sendable () -> Void = { task.cancel(); request?.cancel() }
+        pending[id] = Pending(cancel: cancel, join: { _ = await task.result })
         defer { pending.removeValue(forKey: id) }
         do {
             let result = try await withTaskCancellationHandler {
                 try await task.value
-            } onCancel: {
-                request.cancel()
-            }
+            } onCancel: { cancel() }
             try Task.checkCancellation()
             guard self.store != nil else { throw CancellationError() }
             return result
@@ -874,7 +965,7 @@ public actor ProgressSession {
     public func close() async {
         store = nil
         let calls = Array(pending.values)
-        for call in calls { call.request.cancel() }
+        for call in calls { call.cancel() }
         for call in calls { await call.join() }
     }
 }
@@ -883,6 +974,8 @@ public struct FavoriteCardInfo: Decodable, Sendable {
     public let added, updated, unread: Int64
     public let downloaded, oneShot: Bool
     public let cover: String?
+    public let author: String?
+    public let coverBlurred: Bool?
 }
 
 // The same actor that changes the privacy epoch performs the final check and synchronous disk write.

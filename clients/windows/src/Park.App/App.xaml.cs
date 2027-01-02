@@ -29,6 +29,7 @@ public partial class App : Application
     {
         try
         {
+            if (PackageInstaller.FinishPortableUpdate()) { Exit(); return; }
             await AppHost.Instance.InitializeAsync();
         }
         catch (Exception error) when (error is CryptographicException or UnauthorizedAccessException
@@ -40,6 +41,7 @@ public partial class App : Application
             Exit();
             return;
         }
+        AppHost.Instance.JsEngine.BrowserStatus += MainWindow.ReportBrowserStatus;
         _window = new MainWindow();
         _window.Activate();
     }

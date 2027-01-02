@@ -9,7 +9,10 @@ namespace Park.App.Services;
 internal sealed class DesktopAudio : IDisposable
 {
     private static DesktopAudio? _owner;
-    private readonly MediaPlayerElement _element;
+    private MediaPlayerElement? _element;
+    internal Func<bool>? CanPlay { get; set; }
+    internal Action? Replaced { get; set; }
+    internal bool Active => _owner == this && !_disposed;
     private readonly MainWindow _window;
     private readonly Microsoft.UI.Dispatching.DispatcherQueue _dispatcher;
     private bool _disposed;
@@ -29,7 +32,7 @@ internal sealed class DesktopAudio : IDisposable
 
     public void Play()
     {
-        if (_disposed || _window.IsGated) return;
+        if (_disposed || _window.IsGated || CanPlay?.Invoke() == false) return;
         TakeOwnership();
         Player.Play();
     }
@@ -37,8 +40,10 @@ internal sealed class DesktopAudio : IDisposable
     private void TakeOwnership()
     {
         if (_owner == this) return;
+        var previous = _owner;
         Pause();
         _owner = this;
+        previous?.Replaced?.Invoke();
         Player.CommandManager.IsEnabled = true;
         SetTransportMetadata(true);
     }
@@ -66,7 +71,7 @@ internal sealed class DesktopAudio : IDisposable
         _dispatcher.TryEnqueue(() =>
         {
             if (_disposed || session.PlaybackState != MediaPlaybackState.Playing) return;
-            if (_window.IsGated) Player.Pause();
+            if (_window.IsGated || CanPlay?.Invoke() == false) Player.Pause();
             else TakeOwnership();
         });
     }
@@ -80,13 +85,21 @@ internal sealed class DesktopAudio : IDisposable
         current.Player.Pause();
     }
 
+    internal void DetachElement()
+    {
+        _element?.SetMediaPlayer(null);
+        _element = null;
+    }
+
     public void Dispose()
     {
         if (_disposed) return;
         _disposed = true;
         if (_owner == this) Pause();
         Player.PlaybackSession.PlaybackStateChanged -= OnStateChanged;
-        _element.SetMediaPlayer(null);
+        DetachElement();
+        CanPlay = null;
+        Replaced = null;
         Player.Source = null;
         Player.Dispose();
     }

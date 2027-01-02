@@ -1,9 +1,10 @@
 Park.register({
-  key: 'metadata-javdb', name: 'JavDB', version: '0.0.5', minAppVersion: '0.11.0',
+  key: 'metadata-javdb', name: 'JavDB', version: '0.0.8', minAppVersion: '0.11.0',
   type: 'video', category: 'jav', metadataOnly: true,
   description: '作品资料与磁链', homepage: 'https://javdb.com/',
   domains: ['javdb.com'],
-  network: {
+  diagnostics: {checks: {auto: true}},
+  network: {endpoints: [{key: 'primary', origin: 'https://javdb.com'}],
     mode: 'browser', origin: 'https://javdb.com', vpnHint: true,
     confirmation: {
       selector: '.over18-modal.is-active',
@@ -112,7 +113,8 @@ Park.register({
     if (doc.querySelector('.over18-modal.is-active')) {
       throw Park.error('CONFIRM_REQUIRED', '站点年龄确认未自动完成，请重试', { url: response.url || url });
     }
-    if (/^\s*window\.location\.href\s*=\s*['"]\/login['"];?\s*$/.test(response.body)) {
+    // 部分栏目只返回打开登录弹窗的指令。仅识别完整响应，不执行站点脚本。
+    if (/^\s*(?:window\.openAuthModal\s*\?\s*window\.openAuthModal\(\s*['"]signin['"]\s*\)\s*:\s*)?window\.location\.href\s*=\s*['"]\/login['"];?\s*$/.test(response.body)) {
       throw Park.error('LOGIN_REQUIRED', '需要登录', {url: new URL('/login', this.homepage).href});
     }
     if (doc.querySelector('form[action="/user_sessions"] input[type="password"]') && !doc.querySelector('.movie-list, .movie-panel-info')) {
@@ -153,7 +155,8 @@ Park.register({
       releaseDate: fields['日期'] || fields['ReleasedDate'] || '', duration: fields['時長'] || fields['时长'] || fields.Duration || '',
       director: fields['導演'] || fields['导演'] || fields.Director || '', studio: fields['片商'] || fields.Maker || '',
       publisher: fields['發行商'] || fields['发行商'] || fields.Publisher || '', series: fields['系列'] || fields.Series || '',
-      rating: fields['評分'] || fields['评分'] || fields.Rating || '',
+      // The score may be followed by a localized unit and the number of votes.
+      rating: /^\s*(\d+(?:\.\d+)?)(?=\s|分|$)/.exec(fields['評分'] || fields['评分'] || fields.Rating || '')?.[1] || '',
       actors: names('.movie-panel-info a[href^="/actors/"]'),
       tags: names('.movie-panel-info a[href^="/tags"]'),
       images: [...doc.querySelectorAll('.preview-images a.tile-item[href]')].map(row => ({

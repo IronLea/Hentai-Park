@@ -55,7 +55,7 @@ internal fun FavoriteMigration(store: ProgressStore, prefs: ReaderPreferences, w
                 Text(work.title,style=MaterialTheme.typography.titleMedium)
                 Text(prefs.tr("当前来源：{value0}",mapOf("value0" to (catalog.find { it.optString("key")==work.source }?.optString("name") ?: work.source))),
                     style=MaterialTheme.typography.bodySmall,color=MaterialTheme.colorScheme.onSurfaceVariant)
-                ParkSearchInput(draft,{if(!busy) draft=it},prefs.tr("搜索标题"),Modifier.fillMaxWidth().padding(vertical=8.dp)) {
+                ParkSearchInput(draft,{if(!busy) draft=it},prefs.tr("搜索标题"),Modifier.padding(vertical = ParkGap.s)) {
                     if (!busy && draft.isNotBlank()) { term=draft.trim();generation++ }
                 }
             }
@@ -71,7 +71,7 @@ internal fun FavoriteMigration(store: ProgressStore, prefs: ReaderPreferences, w
                     value=null
                     value=try {
                         val options=JSONObject().put("keyword",term).put("page",1).put("filters",JSONObject()).put("common",JSONObject())
-                        val response=reader.read(context,prefs.proxy){s,r -> s.browse(source,BrowseMethod.SEARCH,JSONArray().put(options).toString(),r)}
+                        val response=reader.read(context){s,r -> s.browse(source,BrowseMethod.SEARCH,JSONArray().put(options).toString(),r)}
                         Result.success(JSONObject(response).getJSONArray("items").objects().filter{it.optString("id").isNotBlank()})
                     } catch(e:CancellationException){throw e} catch(e:Exception){Result.failure(e)}
                 }
@@ -103,7 +103,7 @@ internal fun FavoriteMigration(store: ProgressStore, prefs: ReaderPreferences, w
                 scope.launch {
                     try {
                         val id=candidate.getString("id")
-                        val raw=reader.read(context,prefs.proxy){service,r ->
+                        val raw=reader.read(context){service,r ->
                             service.browse(source,BrowseMethod.DETAIL,JSONArray().put(id).put(candidate).toString(),r)}
                         val detail=JSONObject(raw)
                         require(detail.optString("id",id)==id && detail.optString("title").isNotBlank())
@@ -139,7 +139,7 @@ internal fun FavoriteMigration(store: ProgressStore, prefs: ReaderPreferences, w
             },dismissButton={ TextButton(enabled=!busy,onClick={choice=null}){Text(prefs.tr("取消"))} },
                 confirmButton={ Row {
                     TextButton(enabled=!busy,onClick={perform(false)}){Text(prefs.tr("复制"))}
-                    Button(enabled=!busy,onClick={perform(true)}){Text(prefs.tr("迁移"))}
+                    ParkButton(enabled=!busy,onClick={perform(true)}){Text(prefs.tr("迁移"))}
                 } })
         }
     }

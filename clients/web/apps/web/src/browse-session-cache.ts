@@ -1,9 +1,11 @@
-import { api, ApiError, type DomainEvent, type Source } from './api.js';
+import { api, ApiError, expiredCursor, type DomainEvent, type Source } from './api.js';
 import { t } from './i18n.js';
+import { throwIfAborted, withRequestTimeout } from './request-timeout.js';
 
 type FeedPage = Awaited<ReturnType<typeof api.works>>;
 type Snapshot = { pages: FeedPage[]; loading: boolean; loadingMore: boolean; error?: unknown; paused?: boolean; preview?: boolean };
-const lifetime = 15 * 60 * 1000;
+// Leave time to continue before the API's ten-minute cursor expires.
+const lifetime = 9 * 60 * 1000;
 const databaseName = 'hentai-park-home-cache';
 const databaseVersion = 2;
 const storeName = 'feeds';
@@ -79,7 +81,7 @@ const waiting = new Set<() => void>();
 let running = 0;
 async function scheduled<T>(signal: AbortSignal, run: () => Promise<T>): Promise<T> {
   while (running >= 3) {
-    signal.throwIfAborted();
+    throwIfAborted(signal);
     await new Promise<void>(resolve => {
       const wake = () => {
         waiting.delete(wake);
@@ -92,7 +94,7 @@ async function scheduled<T>(signal: AbortSignal, run: () => Promise<T>): Promise
   }
   running++;
   try {
-    signal.throwIfAborted();
+    throwIfAborted(signal);
     return await run();
   } finally {
     running--;
@@ -108,8 +110,11 @@ function ordered(page: FeedPage) {
 function previewPage(page: FeedPage): FeedPage {
   const seen = new Set<string>();
   const items = ordered(page).filter(w => !w.blocked && !seen.has(w.workId) && seen.add(w.workId)).slice(0,40)
-    .map(({source,workId,title,category,mediaKind,coverAspect,duration,version,updatedAt,capabilities}) => ({
-      source,workId,title,category,mediaKind,coverAspect,duration,version,updatedAt,sourceUrl:'',
+    .map(({source,workId,title,category,mediaKind,coverAspect,coverBlurred,authors,duration,version,updatedAt,capabilities}) => ({
+      source,workId,title,category,mediaKind,coverAspect,coverBlurred,duration,version,updatedAt,sourceUrl:'',
+      authors: Array.isArray(authors)
+        ? authors.map(a => typeof a === 'string' ? a : a?.name ?? a?.label ?? '').filter(Boolean)
+        : undefined,
       capabilities:{metadataOnly:capabilities?.metadataOnly} as typeof capabilities,
     }));
   return {items,page:{limit:40,nextCursor:null},requestId:''};
@@ -164,25 +169,30 @@ export class BrowseSession {
     this.touched = Date.now();
     if (this.request || !this.visibleShelves || (!manual && (this.snapshot.error || this.snapshot.paused))) return;
     if (!more && !manual && this.snapshot.pages.length && Date.now() - this.written < lifetime) return;
-    const cursor = more ? this.snapshot.pages.at(-1)?.page.nextCursor : undefined;
+    let cursor = more ? this.snapshot.pages[this.snapshot.pages.length - 1]?.page.nextCursor : undefined;
     if (more && (!cursor || this.snapshot.preview)) return;
     if (manual) this.empty = 0;
     const generation = ++this.generation, request = this.request = new AbortController();
     const current = () => generation === this.generation && !request.signal.aborted;
     this.failedMore = more;
     try {
-      if (!this.hydrated && this.key && !more) {
+      if (!manual && !this.hydrated && this.key && !more) {
         const cached = await readPersisted(this.key);
         if (!current()) return;
-        if (cached && cached.identity === this.key && Date.now() - cached.written < lifetime && cached.pages?.[0]?.items?.length) {
+        if (cached && cached.identity === this.key && cached.written <= Date.now() && Date.now() - cached.written < lifetime && cached.pages?.[0]?.items?.length) {
           this.update({pages:[previewPage(cached.pages[0])],preview:true,loading:true,loadingMore:false});
         }
       }
       this.hydrated = true;
       this.update({...this.snapshot,loading:!more,loadingMore:more,error:undefined,paused:false});
-      const page = await scheduled(request.signal, () => api.works(
-        {source:this.source,feed:this.feed,filters:this.filters,limit:20,cursor:cursor ?? undefined},
-        AbortSignal.any([request.signal,AbortSignal.timeout(50000)])));
+      const fetchPage = () => scheduled(request.signal, () => withRequestTimeout(request.signal, 50000, signal =>
+        api.works({source:this.source,feed:this.feed,filters:this.filters,limit:20,cursor:cursor ?? undefined}, signal)));
+      const page = await fetchPage().catch(error => {
+        if (!current() || !cursor || !expiredCursor(error)) throw error;
+        cursor = undefined;
+        more = this.failedMore = false;
+        return fetchPage();
+      });
       if (!current()) return;
       if (!more) {
         this.cursors.clear();
@@ -207,6 +217,7 @@ export class BrowseSession {
         else removePersisted(this.source);
       }
       this.update({pages,loading:false,loadingMore:false,paused:!!page.page.nextCursor && this.empty >= 3});
+      return 'success' as const;
     } catch (error) {
       if (!current()) return;
       const denied = error instanceof ApiError && ([401,403,404,423].includes(error.status) || ['AUTH','LOGIN_REQUIRED','NOT_FOUND'].includes(error.code ?? ''));
@@ -215,6 +226,7 @@ export class BrowseSession {
         this.reset(false);
       }
       this.update({...this.snapshot,loading:false,loadingMore:false,error});
+      return 'failed' as const;
     } finally { if (current()) this.request = undefined; }
   }
   get active() { return this.listeners.size > 0; }
@@ -231,10 +243,13 @@ export function browseSession(source: Source, feed: string, filters: string, pri
   return session;
 }
 
-export async function refreshBrowseSessions() {
-  const targets = [...sessions.values()];
-  await Promise.all(targets.map(s => s.refresh()));
-  return targets.some(s => s.active && s.snapshot.error);
+export async function refreshBrowseSessions(sources: Set<string>) {
+  const targets = [...sessions.values()].filter(s => sources.has(s.source) && s.active);
+  const outcomes = await Promise.all(targets.map(s => s.refresh()));
+  return {
+    completed: outcomes.filter(result => result === 'success').length,
+    failed: outcomes.filter(result => result === 'failed').length,
+  };
 }
 
 export function clearBrowseSessions(source?: string) {
@@ -244,7 +259,7 @@ export function clearBrowseSessions(source?: string) {
 }
 
 export async function clearBrowserBrowseCache() {
-  for (const entry of sessions.values()) entry.reset(false);
+  for (const entry of sessions.values()) entry.reset();
   const db = await openDatabase();
   if (db) await new Promise<void>((resolve,reject)=>{
     const transaction=db.transaction(storeName,'readwrite');

@@ -2,7 +2,7 @@ mod backup;
 mod categories;
 pub use categories::{FavoriteEdit, FavoriteIdentity, LibraryCategory};
 mod contract;
-pub use backup::{BackupScope, KeywordHistoryEdit, RestoredSource};
+pub use backup::{BackupPreview, BackupScope, BackupSections, KeywordHistoryEdit, LibraryBlockUndo, RestoredSource};
 mod comic_import;
 mod exports;
 pub use exports::ComicFormat;
@@ -32,4 +32,10 @@ uniffi::setup_scaffolding!();
 #[uniffi::export]
 pub fn document_confirmation_script() -> String {
     include_str!("confirmation.js").to_owned()
+}
+
+/// Shared top-level DOM check for automatic and interactive browser reads.
+#[uniffi::export]
+pub fn document_ready_script() -> String {
+    include_str!("verification-ready.js").to_owned()
 }

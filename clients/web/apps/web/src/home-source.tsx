@@ -1,12 +1,14 @@
+import { openingFeed } from './opening-feed.js';
 // 按可见性和站点配置加载发现页分区，分页与验证后的重试复用当前站点会话。
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
 import { sourceProtocol } from '@hentai-park/domain-model';
 import { type ApiWork, type Source, type DiscoveryShelf } from './api.js';
-import { Arrow, ContentShelf, computeBatchAspect, shelfAspectClass } from './browse-ui.js';
+import { Arrow, ContentShelf, computeBatchAspect, shelfAspectClass, shelfAspectStyle } from './browse-ui.js';
 import { errorMessage } from './page-ui.js';
 import { t, pluginText } from './i18n.js';
 
 import {usePreferences} from './preferences.js';
+import { PlaybackOrigin } from './playback-list.js';
 import { browseSession } from './browse-session-cache.js';
 import { navigateClick } from './app/app-context.js';
 // 在受阻站点的原列表位置验证并重读失败的分页。
@@ -29,7 +31,7 @@ export function HomeSource({ source, visible, directory, hiddenWorks = false, sa
   }, []);
   const manifest = source.manifest ?? {};
   const feeds = manifest.feeds as Array<{key:string;label?:string;options?:Array<{key:string;default?:unknown}>}> | undefined;
-  const feed = String(manifest.defaultFeed ?? feeds?.[0]?.key ?? '');
+  const feed = openingFeed(manifest, prefs.settings.homePreferLatest);
   const filters = JSON.stringify(Object.fromEntries((feeds?.find(item => item.key === feed)?.options ?? []).filter(option => option.default !== undefined).map(option => [option.key,option.default])));
   const privateMode = !prefs.ready || prefs.settings.incognito === true;
   const identity = JSON.stringify([privateMode,source.homeScope,source.source,source.updatedAt,source.enabled,source.installed,source.manifest,feed,filters]);
@@ -47,11 +49,15 @@ export function HomeSource({ source, visible, directory, hiddenWorks = false, sa
   useEffect(() => {
     const element = root.current;
     if (!element || !visible || !canLoad || !foreground) { setActivated(false); return; }
+    // Ignore shelves flashed past while scrolling and brief viewport exits.
+    let timer: number | undefined;
     const observer = new IntersectionObserver(entries => {
-      setActivated(entries.some(entry => entry.isIntersecting));
+      const shown = entries.at(-1)?.isIntersecting === true;
+      window.clearTimeout(timer);
+      timer = window.setTimeout(() => setActivated(shown), shown ? 250 : 600);
     });
     observer.observe(element);
-    return () => observer.disconnect();
+    return () => { window.clearTimeout(timer); observer.disconnect(); };
   }, [visible, canLoad, foreground]);
 
   useEffect(() => {
@@ -59,10 +65,10 @@ export function HomeSource({ source, visible, directory, hiddenWorks = false, sa
     if (!visible || !canLoad) session.pauseIfHidden();
   }, [activated, visible, canLoad, session]);
   useEffect(() => {
-    if (!activated || !visible || !canLoad || error || snapshot.paused || loading || snapshot.loadingMore) return;
+    if (!foreground || !activated || !visible || !canLoad || error || snapshot.paused || loading || snapshot.loadingMore) return;
     const more = !!pages.at(-1)?.page.nextCursor && !pages.some(p => [...p.items,...(p.sections?.flatMap(s=>s.items) ?? [])].some(w=>!w.blocked));
     void session.load(more);
-  }, [activated, visible, canLoad, session, snapshot, error]);
+  }, [foreground, activated, visible, canLoad, session, snapshot, error]);
   useLayoutEffect(() => {
     if (!visible || !canLoad || privateMode) return;
     const track = root.current?.querySelector<HTMLElement>('.shelf-carousel:not(.home-skeleton-carousel) .shelf-track');
@@ -101,11 +107,11 @@ export function HomeSource({ source, visible, directory, hiddenWorks = false, sa
   const aspect = computeBatchAspect(firstBatch ?? [],String(manifest.type ?? ''),String(manifest.category ?? ''));
   if(directory)return <a className="source-directory-card" href={href} hidden={!visible} onClick={event=>{if(event.button===0&&!event.ctrlKey&&!event.metaKey&&!event.shiftKey&&!event.altKey){event.preventDefault();navigate(href);}}}><span>{name}</span><svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8"><path d="m9 5 7 7-7 7"/></svg></a>;
   return <section ref={root} hidden={!visible} className="source-shelves" data-home-source={source.source} aria-busy={loading}>
-    <div className="section-header source-heading"><h2><a href={href} onClick={event => {if(event.button===0&&!event.ctrlKey&&!event.metaKey&&!event.shiftKey&&!event.altKey){event.preventDefault();navigate(href);}}}>{name}</a></h2><div className="source-heading-actions">
+    <div className="section-header source-heading"><h2><a href={href} onClick={event => {if(event.button===0&&!event.ctrlKey&&!event.metaKey&&!event.shiftKey&&!event.altKey){event.preventDefault();navigate(href);}}}><span aria-hidden="true" className="mobile-browse-only source-initial">{Array.from(name)[0]}</span>{name}</a></h2><div className="source-heading-actions">
       {albumHref && <a href={albumHref} onClick={event => navigateClick(event, navigate, albumHref)}>{t('打开相册')}</a>}
-      {!directory && (manifest.capabilities as Record<string,unknown> | undefined)?.feed === true && onToggleHidden ? <button className="source-visibility" disabled={saving} aria-pressed={hiddenWorks} aria-label={t(hiddenWorks ? '显示该站点的作品并自动加载' : '隐藏该站点的作品并停止自动加载')} title={t(hiddenWorks ? '显示该站点的作品并自动加载' : '隐藏该站点的作品并停止自动加载')} onClick={onToggleHidden}><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/>{hiddenWorks?<path d="m3 3 18 18"/>:null}</svg></button>:null}<a href={href} onClick={event => {if(event.button===0&&!event.ctrlKey&&!event.metaKey&&!event.shiftKey&&!event.altKey){event.preventDefault();navigate(href);}}}>{t('进入站点')}</a></div></div>
+      {!directory && (manifest.capabilities as Record<string,unknown> | undefined)?.feed === true && onToggleHidden ? <button className="source-visibility" disabled={saving} aria-pressed={hiddenWorks} aria-label={t(hiddenWorks ? '显示该站点的作品并自动加载' : '隐藏该站点的作品并停止自动加载')} title={t(hiddenWorks ? '显示该站点的作品并自动加载' : '隐藏该站点的作品并停止自动加载')} onClick={onToggleHidden}><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/>{hiddenWorks?<path d="m3 3 18 18"/>:null}</svg><span className="desktop-action-label">{t(hiddenWorks ? '显示作品' : '隐藏作品')}</span></button>:null}<a href={href} onClick={event => {if(event.button===0&&!event.ctrlKey&&!event.metaKey&&!event.shiftKey&&!event.altKey){event.preventDefault();navigate(href);}}}>{t('进入站点')}</a></div></div>
     {canLoad ? <>
-      {pages.length ? <ContentShelf shelf={shelf} heading={false} local navigate={navigate} renderItem={renderItem} batchAspect={aspect} loadingMore={snapshot.loadingMore} onReachEnd={activated && visible && nextCursor && !snapshot.paused && !loading && !error ? loadNext : undefined} /> : null}
+      {pages.length ? <PlaybackOrigin.Provider value={{feed, filters, cursor: nextCursor, preview: snapshot.preview}}><ContentShelf shelf={shelf} heading={false} local navigate={navigate} renderItem={renderItem} batchAspect={aspect} loadingMore={snapshot.loadingMore} onReachEnd={foreground && activated && visible && nextCursor && !snapshot.paused && !loading && !error ? loadNext : undefined} /></PlaybackOrigin.Provider> : null}
       {snapshot.paused && !error && <button className="chip" onClick={() => void session.load(true,true)}>{t('继续加载')}</button>}
       {!hasPages && !error ? <HomeShelfSkeleton manifest={manifest} aspect={aspect} /> : null}
       {error ? <div className="source-feed-status" role="status">
@@ -121,7 +127,7 @@ function HomeShelfSkeleton({ manifest, aspect }: { manifest: Record<string, unkn
   const mediaKind = sourceProtocol.types.find(type => type === manifest.type) ?? (manifest.isPlayable === true ? 'video' : 'comic');
   return <div className="content-shelf shelf-carousel home-skeleton-carousel" role="status" aria-label={t('正在加载')}>
     <button className="shelf-side shelf-side-start" disabled aria-label={t('向前浏览')}><Arrow previous full /></button>
-    <div className={'shelf-track home-skeleton-strip ' + shelfAspectClass(aspect) + ' shelf-' + mediaKind} data-media-kind={mediaKind} aria-hidden="true">
+    <div className={'shelf-track home-skeleton-strip ' + shelfAspectClass(aspect) + ' shelf-' + mediaKind} style={shelfAspectStyle(aspect)} data-media-kind={mediaKind} aria-hidden="true">
       {/* One sizing card follows the real shelf's breakpoints, cover and caption metrics. */}
       <div className="shelf-item">
         <div className={'work-card browse-cover-card media-' + mediaKind}>

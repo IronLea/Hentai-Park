@@ -1,12 +1,10 @@
 // 公开读取遇到可信挑战时，将显示原站的临时 WebView2 覆盖在当前窗口内。
 // 失败按钮绑定原查询和站点会话。用户确认后检查主文档并同步本站 Cookie，再恢复一次读取。
 // 离开原页面、站点失效、应用锁和关闭窗口都会撤销当前交互，页面不持有插件运行时。
-using System.Text.Json;
 using System.Text.Json.Nodes;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.Web.WebView2.Core;
-// 取当前窗口句柄，为独立浏览器控制器提供正确的父窗口。
 using Park.App.Interop;
 // 获取站点注册信息、会话仓库及共享 WebView2 环境。
 using Park.App.Services;
@@ -29,14 +27,12 @@ namespace Park.App.Views;
 
 internal static class VerificationView
 {
-    // 仅返回布尔结果，不从页面读取作品、填写内容或 Cookie 值。
-    private static string PageReadyScript => AccessChallengeEngine.PageReadyCheckScript;
-
     // 未获准恢复的错误继续使用调用页面原有的重试按钮。
-    internal static Button? Action(Exception? failure, Func<SiteVerification, Task> retry)
+    internal static Button? Action(Exception? failure, Func<SiteVerification?, Task> retry)
     {
         if (failure is not SourceError { Verification: { } verification }) return null;
         var button = ParkKit.PrimaryButton(L.Tr("去验证"));
+        var verifiedHome = false;
         button.Click += async (_, _) =>
         {
             if (!button.IsEnabled || !button.IsLoaded || MainWindow.OwnerOf(button) is not {} window ||
@@ -44,7 +40,7 @@ internal static class VerificationView
             var current = AppHost.Instance.Sources.GetSource(verification.Source);
             if (current == null || !verification.CanOpen(current.Key, current.ScriptSha256, current.Enabled, AppSettings.Instance.AdultConfirmed))
             {
-                button.Content = L.Tr("无法打开原站，请稍后重试");
+                ParkKit.SetTonalButtonLabel(button, L.Tr("无法打开原站，请稍后重试"));
                 return;
             }
             button.IsEnabled = false;
@@ -53,9 +49,19 @@ internal static class VerificationView
             button.Unloaded += Leave;
             try
             {
-                if (await OpenAsync(window, verification, lifetime) && !lifetime.IsCancellationRequested &&
-                    button.IsLoaded && !window.IsGated)
-                    await retry(verification);
+                if (verifiedHome)
+                {
+                    await retry(null);
+                    return;
+                }
+                if (!await OpenAsync(window, verification, lifetime) || lifetime.IsCancellationRequested ||
+                    !button.IsLoaded || window.IsGated) return;
+                if (verification.CanResume) await retry(verification);
+                else
+                {
+                    verifiedHome = true;
+                    ParkKit.SetTonalButtonLabel(button, L.Tr("重试"));
+                }
             }
             catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
             finally
@@ -68,24 +74,59 @@ internal static class VerificationView
     }
 
     // 验证页与原按钮共用取消范围。只有页面检查与分区写入都完成才返回 true。
-    private static async Task<bool> OpenAsync(MainWindow window, SiteVerification verification, CancellationTokenSource lifetime)
+    internal static Task<bool> OpenAsync(MainWindow window, SiteVerification verification, CancellationTokenSource lifetime) =>
+        ShowPageAsync(window, verification, lifetime, browseOnly: false);
+
+    // 榜单链接沿用同源无痕窗口。只读取本站分区，不提交验证结果或回写浏览产生的 Cookie。
+    internal static async Task BrowseAsync(MainWindow window, string key, string script, Uri page, CancellationToken ct)
+    {
+        var app = AppHost.Instance;
+        if (window.IsGated || window.HasVerification || !AppSettings.Instance.AdultConfirmed ||
+            app.Sources.GetSource(key) is not { Enabled: true } source || source.ScriptSha256 != script ||
+            !PublicAddressValidator.HostInDomains(page.IdnHost, source.Manifest.Domains)) return;
+        var session = app.Cookies.Session(key);
+        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(ct, session);
+        var document = new SiteVerification(key, "browse", page, "GET", page, null, false, session, script);
+        await ShowPageAsync(window, document, lifetime, browseOnly: true);
+    }
+
+    private static async Task<bool> ShowPageAsync(MainWindow window, SiteVerification verification,
+        CancellationTokenSource lifetime, bool browseOnly)
     {
         var app = AppHost.Instance;
         var source = app.Sources.GetSource(verification.Source);
         if (window.Content is not Grid root || source is not { Enabled: true }) return false;
         var token = lifetime.Token;
         var page = verification.Page;
-        var panel = new Grid { Background = ParkTheme.Current.Workspace, Padding = new Thickness(16), RowSpacing = 8 };
+        var panel = new Grid { Background = ParkTheme.Current.Workspace, Padding = new Thickness(24, 14, 24, 18), RowSpacing = 8 };
         panel.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         panel.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         panel.RowDefinitions.Add(new RowDefinition());
-        var heading = new TextBlock { Text = source.Manifest.Name + " · " + page.IdnHost, TextWrapping = TextWrapping.Wrap };
-        var notice = new TextBlock { Text = L.Tr("正在加载"), TextWrapping = TextWrapping.Wrap };
-        var finish = ParkKit.PrimaryButton(L.Tr("完成并重试"));
+        var heading = new TextBlock
+        {
+            Text = source.Manifest.Name + " · " + page.IdnHost,
+            FontFamily = ParkTheme.SansFont,
+            FontSize = 16,
+            FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+            Foreground = ParkTheme.Current.OnSurface,
+            VerticalAlignment = VerticalAlignment.Center,
+            TextWrapping = TextWrapping.Wrap,
+        };
+        var notice = new TextBlock
+        {
+            Text = L.Tr("正在加载"),
+            FontFamily = ParkTheme.SansFont,
+            FontSize = 12.5,
+            Foreground = ParkTheme.Current.OnSurfaceVariant,
+            TextWrapping = TextWrapping.Wrap,
+        };
+        notice.RegisterPropertyChangedCallback(TextBlock.TextProperty, (_, _) =>
+            notice.Visibility = string.IsNullOrWhiteSpace(notice.Text) ? Visibility.Collapsed : Visibility.Visible);
+        var finish = ParkKit.PrimaryButton(verification.CanResume ? L.Tr("完成并重试") : L.Tr("完成"));
         finish.IsEnabled = false;
-        var cancel = ParkKit.TonalButton(L.Tr("取消"));
-        var buttons = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
-        buttons.Children.Add(finish);
+        var cancel = ParkKit.TonalButton(L.Tr(browseOnly ? "关闭" : "取消"));
+        var buttons = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, VerticalAlignment = VerticalAlignment.Center };
+        if (!browseOnly) buttons.Children.Add(finish);
         buttons.Children.Add(cancel);
         var bar = new Grid { ColumnSpacing = 12 };
         bar.ColumnDefinitions.Add(new ColumnDefinition());
@@ -103,13 +144,14 @@ internal static class VerificationView
         root.Children.Add(panel);
         cancel.Focus(FocusState.Programmatic);
 
+        WebViewHost? host = null;
         CoreWebView2Controller? controller = null;
         var completed = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         void Stop()
         {
             // 原生窗口和 XAML 分别隐藏，避免锁屏时仍在等待异步清理的面板遮挡解锁页。
             panel.Visibility = Visibility.Collapsed;
-            if (controller != null) controller.IsVisible = false;
+            host?.Hide();
             lifetime.Cancel();
         }
         void CheckSource()
@@ -125,18 +167,21 @@ internal static class VerificationView
         }
         void Layout(object? sender, object e)
         {
-            if (controller == null || viewport.XamlRoot == null || token.IsCancellationRequested) return;
+            if (host == null || controller == null || token.IsCancellationRequested) return;
+            if (window.IsGated || viewport.XamlRoot == null || viewport.ActualWidth <= 0 || viewport.ActualHeight <= 0)
+            {
+                host.Hide();
+                return;
+            }
             var rect = viewport.TransformToVisual(root).TransformBounds(
                 new Windows.Foundation.Rect(0, 0, viewport.ActualWidth, viewport.ActualHeight));
             var scale = viewport.XamlRoot.RasterizationScale;
-            controller.Bounds = new System.Drawing.Rectangle((int)(rect.X * scale), (int)(rect.Y * scale),
-                (int)(rect.Width * scale), (int)(rect.Height * scale));
-            controller.IsVisible = rect.Width > 0 && rect.Height > 0 && !window.IsGated;
+            int Pixels(double value) => (int)Math.Round(value * scale);
+            host.Show(controller, new(Pixels(rect.X), Pixels(rect.Y), Pixels(rect.Width), Pixels(rect.Height)));
         }
         cancel.Click += (_, _) => Stop();
         window.StopVerification += Stop;
         app.Sources.SourcesChanged += CheckSource;
-        viewport.LayoutUpdated += Layout;
         using var registration = token.Register(() => completed.TrySetCanceled(token));
         try
         {
@@ -149,12 +194,13 @@ internal static class VerificationView
             if (verification.DeclaredGate && gate == null) throw new InvalidOperationException();
             // 主页面已限定为站点同源域名。与目录请求一致，允许系统代理返回专用 Fake IP 段。
             await PublicAddressValidator.ResolveValidatedAddressesAsync(page.IdnHost, allowFakeIp: true, token);
-            var env = await app.JsEngine.EnsureEnvironmentAsync();
+            var env = await app.JsEngine.EnsureEnvironmentAsync().WaitAsync(TimeSpan.FromSeconds(15), token);
             token.ThrowIfCancellationRequested();
             var options = env.CreateCoreWebView2ControllerOptions();
             options.ProfileName = "verify_" + Guid.NewGuid().ToString("N");
             options.IsInPrivateModeEnabled = true;
-            controller = await env.CreateCoreWebView2ControllerAsync(NativeWindowHelper.GetHwnd(window), options);
+            host = new WebViewHost(window);
+            controller = await PrivateBrowser.CreateAsync(env, host.Handle, options, token);
             controller.IsVisible = false;
             token.ThrowIfCancellationRequested();
             var web = controller.CoreWebView2;
@@ -169,6 +215,7 @@ internal static class VerificationView
             web.Settings.IsPasswordAutosaveEnabled = false;
             if (verification.UserAgent is { Length: > 0 } ua) web.Settings.UserAgent = ua;
             web.PermissionRequested += (_, e) => e.State = CoreWebView2PermissionState.Deny;
+            web.BasicAuthenticationRequested += (_, e) => e.Cancel = true;
             web.NewWindowRequested += (_, e) => e.Handled = true;
             web.DownloadStarting += (_, e) => e.Cancel = true;
             web.ServerCertificateErrorDetected += (_, e) => e.Action = CoreWebView2ServerCertificateErrorAction.Cancel;
@@ -196,19 +243,12 @@ internal static class VerificationView
 
             var initial = app.Cookies.VerificationCookies(source.Key, page, manifest.Domains);
             var manager = web.CookieManager;
-            foreach (var item in initial)
-            {
-                var cookie = manager.CreateCookie(item.Name, item.Value, item.HostOnly ? item.Domain : "." + item.Domain, item.Path);
-                cookie.IsHttpOnly = item.HttpOnly;
-                cookie.IsSecure = item.Secure;
-                if (item.ExpiresAtMs is long expiry) cookie.Expires = DateTimeOffset.FromUnixTimeMilliseconds(expiry).UtcDateTime;
-                manager.AddOrUpdateCookie(cookie);
-            }
+            var browserCookies = await BrowserCookieSession.StartAsync(manager, initial, token);
             // 只有当前主文档可以放行。部分挑战会返回 200，必须同时检查响应头与页面。
             ulong navigation = 0;
             Uri? document = null;
             bool challenged = false;
-            bool ready = false, saving = false;
+            bool ready = false, checking = false, saving = false;
             web.NavigationStarting += (_, e) =>
             {
                 e.Cancel = saving || !verification.Allows(e.Uri, false);
@@ -221,7 +261,10 @@ internal static class VerificationView
             };
             web.WebResourceResponseReceived += (_, e) =>
             {
+                // 同址重定向的响应可能晚于下一次 NavigationStarting 到达。
+                // 跳转响应不是最终文档，不能让它的挑战标记锁住已加载的新页面。
                 if (token.IsCancellationRequested || !Uri.TryCreate(e.Request.Uri, UriKind.Absolute, out var url) ||
+                    e.Response.StatusCode is 301 or 302 or 303 or 307 or 308 ||
                     url != document || !e.Response.Headers.Contains("cf-mitigated") ||
                     !string.Equals(e.Response.Headers.GetHeader("cf-mitigated"), "challenge", StringComparison.OrdinalIgnoreCase)) return;
                 challenged = true;
@@ -232,54 +275,45 @@ internal static class VerificationView
             {
                 if (e.NavigationId != navigation || token.IsCancellationRequested) return;
                 ready = !challenged && e.IsSuccess && e.HttpStatusCode is >= 200 and < 300 && verification.Allows(web.Source, false);
-                finish.IsEnabled = ready && !saving;
-                notice.Text = ready ? L.Tr("请在原站完成验证后再重试") : L.Tr("站点验证暂未完成");
+                finish.IsEnabled = ready && !checking && !saving;
+                notice.Text = browseOnly ? (e.IsSuccess ? "" : L.Tr("无法打开原站"))
+                    : ready ? L.Tr("请在原站完成验证后再重试") : L.Tr("站点验证暂未完成");
             };
             finish.Click += async (_, _) =>
             {
-                if (!ready || saving || token.IsCancellationRequested || window.IsGated) return;
-                var current = navigation;
-                saving = true;
+                if (browseOnly || !ready || checking || saving || token.IsCancellationRequested || window.IsGated) return;
+                checking = true;
                 finish.IsEnabled = false;
                 try
                 {
-                    var rule = gate == null ? "null" : JsonSerializer.Serialize(new { gate = gate.Selector, ready = gate.ReadySelector });
-                    var passed = await web.ExecuteScriptAsync($"({PageReadyScript})({rule})").WaitAsync(token);
-                    if (passed != "true")
+                    bool Current() => !window.IsGated && ready && verification.Allows(web.Source, false);
+                    if (!await AccessChallengeEngine.IsStablePageAsync(web, gate, manifest.Domains, Current, token))
                     {
-                        notice.Text = L.Tr("站点验证暂未完成");
+                        if (ready) notice.Text = L.Tr("站点验证暂未完成");
                         return;
                     }
-                    if (gate is { RequiredCookies.Count: > 0 })
-                    {
-                        // 必要 Cookie 必须实际适用于当前文档，其他路径和子框架均不能代替。
-                        var active = await manager.GetCookiesAsync(web.Source).WaitAsync(token);
-                        if (gate.RequiredCookies.Any(name => !active.Any(c => c.Name == name && c.Value.Length > 0 &&
-                            PublicAddressValidator.HostInDomains(c.Domain.TrimStart('.'), manifest.Domains))))
-                        {
-                            notice.Text = L.Tr("站点验证暂未完成");
-                            return;
-                        }
-                    }
-                    var cookies = await manager.GetCookiesAsync(string.Empty).WaitAsync(token);
-                    var after = cookies.Select(c => new StoredCookie(c.Name, c.Value, c.Domain.TrimStart('.').ToLowerInvariant(),
-                        c.Path, c.IsSecure, c.IsHttpOnly, c.IsSession ? null : new DateTimeOffset(c.Expires.ToUniversalTime()).ToUnixTimeMilliseconds(),
-                        !c.Domain.StartsWith('.'))).ToList();
+                    var current = navigation;
+                    var address = web.Source;
+                    saving = true;
+                    var after = await browserCookies.SnapshotAsync(token);
                     CheckSource();
                     token.ThrowIfCancellationRequested();
-                    if (current != navigation || window.IsGated || !ready || !verification.Allows(web.Source, false)) return;
+                    if (!Current() || current != navigation || address != web.Source) return;
                     await app.Cookies.CompleteVerificationAsync(source.Key, page, manifest.Domains, initial, after, token);
+                    DiscoveryFeed.InvalidateSource(source.Key);
                     completed.TrySetResult(true);
                 }
                 catch (OperationCanceledException) when (token.IsCancellationRequested) { }
                 catch (Exception) { notice.Text = L.Tr("保存失败，请重试"); }
                 finally
                 {
+                    checking = false;
                     saving = false;
                     finish.IsEnabled = ready && !completed.Task.IsCompleted;
                 }
             };
             Layout(null, EventArgs.Empty);
+            viewport.LayoutUpdated += Layout;
             web.Navigate(page.AbsoluteUri);
             return await completed.Task;
         }
@@ -297,6 +331,7 @@ internal static class VerificationView
             app.Sources.SourcesChanged -= CheckSource;
             viewport.LayoutUpdated -= Layout;
             controller?.Close();
+            host?.Dispose();
             root.Children.Remove(panel);
         }
     }

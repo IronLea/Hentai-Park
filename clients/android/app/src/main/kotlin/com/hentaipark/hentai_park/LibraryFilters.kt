@@ -12,6 +12,9 @@ import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.*
 import uniffi.park_ffi.ProgressStore
@@ -29,6 +32,16 @@ internal class LibraryFilters {
     var advanced by mutableStateOf(false)
     var translation by mutableStateOf(PageTranslation.Default)
     val active: Boolean get() = uncategorized || listOf(query.trim(), category, domain, source, media, status).any { it.isNotEmpty() }
+
+    fun clearCriteria() {
+        query = ""
+        category = ""
+        uncategorized = false
+        domain = ""
+        source = ""
+        media = ""
+        status = ""
+    }
 
     private fun matchesCategories(names: List<String>) = if (uncategorized) names.isEmpty() else category.isEmpty() || category in names
 
@@ -80,19 +93,22 @@ internal class LibraryFilters {
 @OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
 @Composable
 internal fun DownloadFilters(filters: LibraryFilters, prefs: ReaderPreferences) {
-    ModalBottomSheet(onDismissRequest = { filters.advanced = false }) {
-        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 12.dp)) {
+    AdaptiveSheet(
+        onDismiss = { filters.advanced = false },
+        prefs = prefs,
+    ) {
+        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).navigationBarsPadding().padding(horizontal = 16.dp, vertical = 12.dp)) {
             val media = listOf("" to "全部", "comic" to "漫画", "video" to "视频", "voice" to "音声",
                 "novel" to "小说", "tavern" to "酒馆", "game" to "游戏", "article" to "吃瓜", "mixed" to "混合", "unknown" to "未知")
             val states = listOf("" to "全部", "0" to "等待中", "1" to "正在下载", "2" to "已暂停", "3" to "已完成", "4" to "下载失败")
             Text(prefs.tr("类型"), style = MaterialTheme.typography.titleMedium)
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                for ((kind, label) in media) ParkFilterChip(filters.media == kind, { filters.media = kind }, { Text(prefs.tr(label)) })
+                for ((kind, label) in media) ParkFilterChip(filters.media == kind, { filters.media = kind }, { Text(prefs.tr(label)) }, multi = false)
             }
             Spacer(Modifier.height(16.dp))
             Text(prefs.tr("下载状态"), style = MaterialTheme.typography.titleMedium)
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                for ((status, label) in states) ParkFilterChip(filters.status == status, { filters.status = status }, { Text(prefs.tr(label)) })
+                for ((status, label) in states) ParkFilterChip(filters.status == status, { filters.status = status }, { Text(prefs.tr(label)) }, multi = false)
             }
         }
     }
@@ -101,65 +117,170 @@ internal fun DownloadFilters(filters: LibraryFilters, prefs: ReaderPreferences) 
 @Composable
 internal fun rememberLibraryFilters() = rememberSaveable(saver = LibraryFilters.Saver) { LibraryFilters() }
 
+/** Keep the count and the primary commands visible even when the list is scrolled. */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-internal fun FavoriteSelectionHeader(
-    prefs: ReaderPreferences, count: Int, enabled: Boolean, cancel: () -> Unit,
-    categorize: () -> Unit, markRead: () -> Unit, migrate: () -> Unit, remove: () -> Unit,
+internal fun LibrarySelectionHeader(
+    prefs: ReaderPreferences, count: Int, total: Int, enabled: Boolean, cancel: () -> Unit,
+    selectAll: (Boolean) -> Unit, showActions: Boolean = true, actions: @Composable (wide: Boolean) -> Unit,
 ) {
-    var menu by remember { mutableStateOf(false) }
-    val category = prefs.tr("分类")
-    val labels = listOf(category, prefs.tr("标为已读"), prefs.tr("迁移到其他站点"), prefs.tr("取消收藏"))
-    val actions = listOf(categorize, markRead, migrate, remove)
-    val icons = listOf(R.drawable.folder_action, R.drawable.read_action, R.drawable.migrate_action, R.drawable.unfavorite_action)
-    val text = androidx.compose.ui.text.rememberTextMeasurer().measure(category, MaterialTheme.typography.labelMedium)
-    val labelWidth = with(androidx.compose.ui.platform.LocalDensity.current) { text.size.width.toDp() }
-    BoxWithConstraints(Modifier.fillMaxWidth()) {
-        val compact = (labelWidth + 16.dp).coerceAtLeast(48.dp) + 156.dp > maxWidth / 2
-        Row(Modifier.fillMaxWidth().padding(horizontal=4.dp), verticalAlignment=Alignment.CenterVertically) {
-            IconButton(onClick=cancel) { Icon(painterResource(R.drawable.close_action), prefs.tr("取消选择")) }
-            ParkBarTitle(prefs.tr("已选 {value0}", mapOf("value0" to count.toString())))
-            if (compact) Box {
-                IconButton(onClick={ menu = true }) { Icon(painterResource(R.drawable.more_action), prefs.tr("更多")) }
-                DropdownMenu(expanded=menu, onDismissRequest={ menu=false }) {
-                    labels.forEachIndexed { i, label ->
-                        DropdownMenuItem(text={Text(label)}, leadingIcon={Icon(painterResource(icons[i]), null)},
-                            enabled=enabled && (i != 1 || !prefs.incognito), onClick={menu=false; actions[i]()})
-                    }
+    val all = total > 0 && count == total
+    @Composable fun title(modifier: Modifier) {
+        Row(modifier, verticalAlignment = Alignment.CenterVertically) {
+            IconButton(enabled = enabled, onClick = cancel) {
+                Icon(painterResource(R.drawable.close_action), prefs.tr("取消选择"))
+            }
+            Text(prefs.tr("已选 {value0}", mapOf("value0" to count.toString())), Modifier.weight(1f),
+                style = MaterialTheme.typography.titleMedium)
+            ParkTool(prefs.tr(if (all) "取消全选" else "全选"), enabled = enabled && total > 0) { selectAll(!all) }
+        }
+    }
+    Surface(color = MaterialTheme.colorScheme.surfaceContainerLow) {
+        BoxWithConstraints(Modifier.fillMaxWidth().padding(horizontal = ParkGap.iconEdge)) {
+            if (!showActions) {
+                title(Modifier.fillMaxWidth())
+            } else if (maxWidth >= 720.dp * androidx.compose.ui.platform.LocalDensity.current.fontScale) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    title(Modifier.weight(1f))
+                    FlowRow(Modifier.widthIn(max = this@BoxWithConstraints.maxWidth * .66f)) { actions(true) }
                 }
-            } else {
-                TextButton(enabled=enabled, onClick=categorize) { Text(category) }
-                for (i in 1..3) IconButton(enabled=enabled && (i != 1 || !prefs.incognito), onClick=actions[i]) {
-                    Icon(painterResource(icons[i]), labels[i])
-                }
+            } else Column {
+                title(Modifier.fillMaxWidth())
+                FlowRow(Modifier.fillMaxWidth().padding(horizontal = ParkGap.s),
+                    horizontalArrangement = Arrangement.SpaceBetween) { actions(false) }
             }
         }
     }
 }
 
+internal data class LibraryMenuAction(
+    val key: String,
+    val icon: Int,
+    val onClick: () -> Unit,
+    val sectionBefore: String? = null,
+)
+
 @Composable
-internal fun LibraryHeader(title: String, prefs: ReaderPreferences, filters: LibraryFilters, grid: Boolean, enabled: Boolean,
-                          toggleGrid: () -> Unit, actions: List<Pair<String, () -> Unit>>, onUpdates: (() -> Unit)? = null) {
+internal fun FavoriteSelectionActions(
+    prefs: ReaderPreferences, enabled: Boolean, wide: Boolean, categorize: () -> Unit, markRead: () -> Unit,
+    migrate: () -> Unit, remove: () -> Unit,
+) {
     var menu by remember { mutableStateOf(false) }
-    Column(Modifier.fillMaxWidth()) {
-        Row(Modifier.fillMaxWidth().heightIn(min=48.dp).padding(start=16.dp, end=4.dp), verticalAlignment=Alignment.CenterVertically) {
-            if (onUpdates != null) ShelfSegments(prefs, false, onUpdates, Modifier.weight(1f))
-            else ParkBarTitle(prefs.tr(title))
-            PageTranslationAction(prefs, filters.translation, true) { filters.translation=it }
-            IconButton(enabled=enabled, onClick=toggleGrid) {
-                Icon(painterResource(if (grid) R.drawable.list_action else R.drawable.grid_action), prefs.tr(if (grid) "切换为列表" else "切换为网格"))
+    ParkTool(prefs.tr("分类"), R.drawable.category_action, enabled, categorize)
+    if (wide) {
+        ParkTool(prefs.tr("标为已读"), R.drawable.read_action, enabled && !prefs.incognito, markRead)
+        ParkTool(prefs.tr("迁移到其他站点"), R.drawable.migrate_action, enabled, migrate)
+        ParkTool(prefs.tr("取消收藏"), R.drawable.unfavorite_action, enabled, remove)
+    } else {
+        ParkTool(prefs.tr("取消收藏"), R.drawable.unfavorite_action, enabled, remove)
+        Box {
+            ParkTool(prefs.tr("更多"), R.drawable.more_action, enabled) { menu = true }
+            ParkDropdownMenu(expanded = menu && enabled, onDismissRequest = { menu = false }) {
+                ParkMenuItem(
+                    label = prefs.tr("标为已读"),
+                    icon = R.drawable.read_action,
+                    enabled = !prefs.incognito,
+                ) { menu = false; markRead() }
+                ParkMenuItem(
+                    label = prefs.tr("迁移到其他站点"),
+                    icon = R.drawable.migrate_action,
+                ) { menu = false; migrate() }
             }
-            IconToggleButton(checked=filters.advanced, enabled=enabled, onCheckedChange={ filters.advanced=it }) {
-                Icon(painterResource(R.drawable.tune), prefs.tr(if (onUpdates != null) "筛选与排序" else "筛选"))
+        }
+    }
+    if (prefs.incognito && wide) Text(prefs.tr("无痕模式下无法更改已读状态"),
+        Modifier.fillMaxWidth().padding(bottom = ParkGap.s), style = MaterialTheme.typography.bodySmall)
+}
+
+@Composable
+internal fun LibraryHeader(
+    title: String,
+    prefs: ReaderPreferences,
+    filters: LibraryFilters,
+    grid: Boolean,
+    enabled: Boolean,
+    toggleGrid: () -> Unit,
+    actions: List<LibraryMenuAction>,
+    onUpdates: (() -> Unit)? = null,
+    unseenUpdates: Boolean = false,
+    onHistory: (() -> Unit)? = null,
+    select: (() -> Unit)? = null,
+    showTools: Boolean = true,
+    activeFilter: Boolean = filters.advanced || filters.media.isNotEmpty() || filters.status.isNotEmpty(),
+) {
+    var menu by remember { mutableStateOf(false) }
+    var translating by remember { mutableStateOf(false) }
+    if (translating) PageTranslationSheet(prefs, filters.translation, { translating = false }) { filters.translation = it }
+    Column(Modifier.fillMaxWidth()) {
+        if (!compactSearchIme()) ShelfToolbar(prefs, onHistory != null) { compact ->
+            if (onHistory != null) ShelfSegments(prefs, false, onHistory, Modifier.weight(1f))
+            else ParkBarTitle(prefs.tr(title))
+            if (showTools) {
+                if (!compact && select != null && onUpdates != null) IconButton(enabled = enabled, onClick = select) {
+                    Icon(painterResource(R.drawable.select_action), prefs.tr("批量选择"))
+                }
+                if (!compact) IconButton(enabled=enabled, onClick=toggleGrid) {
+                    Icon(painterResource(if (grid) R.drawable.list_action else R.drawable.grid_action), prefs.tr(if (grid) "切换为列表" else "切换为网格"))
+                }
+                IconToggleButton(checked=filters.advanced, enabled=enabled, onCheckedChange={ filters.advanced=it }) {
+                    Icon(
+                        painterResource(R.drawable.tune),
+                        prefs.tr(if (onUpdates != null) "筛选与排序" else "筛选"),
+                        tint = if (activeFilter) MaterialTheme.colorScheme.primary else LocalContentColor.current,
+                    )
+                }
             }
             Box {
                 IconButton(enabled=enabled, onClick={ menu=true }) { Icon(painterResource(R.drawable.more_action), prefs.tr("更多")) }
-                DropdownMenu(expanded=menu, onDismissRequest={menu=false}) {
-                    for ((key, action) in actions) DropdownMenuItem(text={Text(prefs.tr(key))},onClick={menu=false;action()})
+                ParkDropdownMenu(expanded=menu, onDismissRequest={menu=false}) {
+                    var hasSection = false
+                    if (showTools) {
+                        if (compact && select != null) {
+                            ParkMenuItem(prefs.tr("批量选择"), R.drawable.select_action, enabled) { menu = false; select() }
+                        }
+                        ParkMenuSection(prefs.tr("显示"), showDivider = compact && select != null)
+                        hasSection = true
+                        if (compact) {
+                            ParkMenuItem(prefs.tr(if (grid) "切换为列表" else "切换为网格"),
+                                if (grid) R.drawable.list_action else R.drawable.grid_action, enabled) {
+                                menu = false
+                                toggleGrid()
+                            }
+                        }
+                        ParkMenuItem(prefs.tr("内容翻译"), R.drawable.translate_action) {
+                            menu = false; translating = true
+                        }
+                    }
+                    actions.forEachIndexed { index, item ->
+                        if (item.sectionBefore != null) {
+                            ParkMenuSection(prefs.tr(item.sectionBefore), showDivider = hasSection || index > 0)
+                            hasSection = true
+                        } else if (index == 0 && hasSection) {
+                            ParkMenuSection(showDivider = true)
+                        }
+                        ParkMenuItem(prefs.tr(item.key), item.icon) { menu = false; item.onClick() }
+                    }
                 }
             }
         }
-        ParkSearchInput(filters.query, { filters.query = it }, prefs.tr(if (onUpdates != null) "搜索书架" else "搜索书库"),
-            Modifier.fillMaxWidth().padding(horizontal=16.dp, vertical=6.dp))
+        if (showTools || onUpdates != null) Row(Modifier.fillMaxWidth().pageSearchPadding(trailingAction = true),
+            horizontalArrangement = Arrangement.spacedBy(ParkGap.xs),
+            verticalAlignment = Alignment.CenterVertically) {
+            if (showTools) ParkSearchInput(filters.query, { filters.query = it }, prefs.tr(if (onUpdates != null) "搜索书架" else "搜索书库"),
+                Modifier.weight(1f))
+            else Spacer(Modifier.weight(1f))
+            if (onUpdates != null) {
+                TextButton(onClick = onUpdates, modifier = Modifier.widthIn(max = 124.dp).heightIn(min = 48.dp)) {
+                    Text(prefs.tr("近期更新"))
+                    if (unseenUpdates) {
+                        Spacer(Modifier.width(ParkGap.xs))
+                        Badge()
+                    }
+                }
+            } else if (select != null) TextButton(enabled = enabled, onClick = select, modifier = Modifier.widthIn(max = 124.dp)) {
+                Text(prefs.tr("批量选择"))
+            }
+        }
     }
 }
 
@@ -234,24 +355,51 @@ private fun LibraryChoice(all: String, selected: String, options: Map<String, St
     var expanded by remember { mutableStateOf(false) }
     Box {
         ParkMenuChip(options[selected] ?: all, selected.isNotEmpty(), { expanded = true })
-        DropdownMenu(expanded, { expanded = false }) {
-            for ((id, text) in mapOf("" to all) + options) DropdownMenuItem(
-                text = { Text(text) },
-                onClick = { change(id); expanded = false },
-            )
-            footer?.let { (label,action) -> DropdownMenuItem(text={Text(label)},onClick={expanded=false;action()}) }
+        ParkDropdownMenu(expanded, { expanded = false }) {
+            for ((id, text) in mapOf("" to all) + options) {
+                ParkChoiceMenuItem(
+                    label = text,
+                    selected = id == selected,
+                ) { change(id); expanded = false }
+            }
+            footer?.let { (label, action) ->
+                ParkMenuSection(showDivider = true)
+                ParkMenuItem(label, R.drawable.add_action) { expanded = false; action() }
+            }
         }
     }
 }
 
 
 @Composable
-internal fun ShelfSegments(prefs: ReaderPreferences, updates: Boolean, switch: () -> Unit, modifier: Modifier = Modifier) {
+internal fun ShelfToolbar(
+    prefs: ReaderPreferences, hasTabs: Boolean, startAtEdge: Boolean = false,
+    content: @Composable RowScope.(compact: Boolean) -> Unit,
+) {
+    val padding = if (startAtEdge) ParkGap.iconEdge else ParkGap.page
+    BoxWithConstraints(Modifier.fillMaxWidth().padding(start = padding, end = ParkGap.iconEdge)) {
+        val compact = if (!hasTabs) false else {
+            val measure = rememberTextMeasurer()
+            val style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold)
+            val width = with(LocalDensity.current) {
+                fun label(key: String) = maxOf(48.dp, measure.measure(prefs.tr(key), style).size.width.toDp() + ParkGap.xs * 2)
+                label("收藏") + label("历史")
+            }
+            maxWidth < width + 48.dp * 4
+        }
+        Row(Modifier.fillMaxWidth().heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
+            content(compact)
+        }
+    }
+}
+
+@Composable
+internal fun ShelfSegments(prefs: ReaderPreferences, history: Boolean, switch: () -> Unit, modifier: Modifier = Modifier) {
     val scroll = rememberScrollState()
-    LaunchedEffect(updates, scroll.maxValue) { scroll.scrollTo(if (updates) scroll.maxValue else 0) }
+    LaunchedEffect(history, scroll.maxValue) { scroll.scrollTo(if (history) scroll.maxValue else 0) }
     Row(modifier.horizontalScroll(scroll).selectableGroup(), verticalAlignment=Alignment.CenterVertically) {
-        for ((index, title) in listOf("收藏","更新").withIndex()) {
-            val selected = (index == 1) == updates
+        for ((index, title) in listOf("收藏","历史").withIndex()) {
+            val selected = (index == 1) == history
             ParkTab(prefs.tr(title), selected) { if (!selected) switch() }
         }
     }

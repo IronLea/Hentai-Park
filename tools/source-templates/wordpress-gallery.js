@@ -166,6 +166,7 @@
     if (!slugs.length) throw Park.error('PARSE', '未找到图片推荐或热门列表');
     return slugs.slice(0, 100);
   }
+// BEGIN POPULAR
   async function popular(source, req, path) {
     const filters = req.options || {}, params = filtersFor(source, filters);
     const cacheKey = path + JSON.stringify(params), cached = popularCache.get(cacheKey);
@@ -173,20 +174,23 @@
     if (cached && Date.now() - cached.time < 60 * 1000) ordered = cached.items;
     else {
       const html = await source.http.text(SITE.home + path), slugs = popularSlugs(html), data = [];
+      const cards = names => names.map(slug => data.find(p => {
+        try { return decodeURIComponent(p.slug) === slug; } catch (_) { return false; }
+      })).filter(p => allowed(source, p, filters)).map(item).filter(Boolean);
       // Bounded REST batches avoid fetching dozens of full gallery bodies in one response.
       for (let offset = 0; offset < slugs.length; offset += PAGE_SIZE) {
         const batch = await posts(source, {per_page: PAGE_SIZE, slug: slugs.slice(offset, offset + PAGE_SIZE).join(','), ...params});
         data.push(...batch.data);
+        if (offset === 0 && slugs.length > PAGE_SIZE) req.onFirstBatch?.(cards(slugs.slice(0, PAGE_SIZE)));
       }
-      ordered = slugs.map(slug => data.find(p => {
-        try { return decodeURIComponent(p.slug) === slug; } catch (_) { return false; }
-      })).filter(p => allowed(source, p, filters)).map(item).filter(Boolean);
+      ordered = cards(slugs);
       popularCache.delete(cacheKey); popularCache.set(cacheKey, {time: Date.now(), items: ordered});
       while (popularCache.size > 12) popularCache.delete(popularCache.keys().next().value);
     }
     const page = pageNumber(req.page), totalPages = Math.max(1, Math.ceil(ordered.length / PAGE_SIZE));
     return {items: ordered.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE), page, total: ordered.length, totalPages, hasNext: page < totalPages};
   }
+// END POPULAR
   async function getPost(source, value) {
     const id = idValue(value), cached = cache.get(id);
     if (cached && Date.now() - cached.time < 5 * 60 * 1000) {
@@ -212,14 +216,15 @@
     i18n: __I18N__,
     key: SITE.key, name: SITE.name, version: '__VERSION__', minAppVersion: '0.9.2', type: 'comic', category: 'gallery',
     color: SITE.color, description: SITE.description, homepage: SITE.home, domains: [SITE.domain], language: SITE.language,
-    network: {mode: 'native', vpnHint: true}, imageHeaders: {Referer: SITE.home + '/'},
+    diagnostics: {checks: {auto: true}},
+    network: {endpoints: [{key: 'primary', origin: SITE.home}], mode: 'native', vpnHint: true}, imageHeaders: {Referer: SITE.home + '/'},
 __LINKS__
     defaultFeed: SITE.key === 'pixibb' ? 'recommend' : 'popular',
     feeds: [
-      {key: SITE.key === 'pixibb' ? 'recommend' : 'popular', label: SITE.key === 'pixibb' ? '推荐' : '热门', options: filters},
-      ...(SITE.month ? [{key: 'month', label: '本月热门', options: filters},
-        {key: 'week', label: '本周热门', options: filters}] : []),
-      {key: 'latest', label: '最新', options: filters},
+      {key: SITE.key === 'pixibb' ? 'recommend' : 'popular', label: SITE.key === 'pixibb' ? '推荐' : '热门', directory: {option: 'category', mode: 'shortcut'}, options: filters},
+      ...(SITE.month ? [{key: 'month', label: '本月热门', directory: {option: 'category', mode: 'shortcut'}, options: filters},
+        {key: 'week', label: '本周热门', directory: {option: 'category', mode: 'shortcut'}, options: filters}] : []),
+      {key: 'latest', label: '最新', directory: {option: 'category', mode: 'shortcut'}, options: filters},
     ],
     searchFilters: filters,
     async filterOptions(request) {

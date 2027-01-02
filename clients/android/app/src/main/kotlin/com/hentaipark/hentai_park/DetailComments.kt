@@ -1,6 +1,7 @@
 package com.hentaipark.hentai_park
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -8,6 +9,7 @@ import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.*
@@ -65,7 +67,7 @@ internal fun DetailComments(source: String, id: String, detail: JSONObject, site
             val options=JSONObject().put("page",page.page+1).put("cursor",page.cursor ?: JSONObject.NULL)
                 .put("sort",page.order).put("parentId",page.parent ?: JSONObject.NULL)
                 .put("context",JSONObject().put("url",detail.optString("url")))
-            val result=JSONObject(reader.read(context,prefs.proxy){ service,request ->
+            val result=JSONObject(reader.read(context){ service,request ->
                 service.browse(source,BrowseMethod.COMMENTS,JSONArray().put(id).put(options).toString(),request)
             })
             val reset=result.optBoolean("reset")
@@ -96,19 +98,19 @@ internal fun DetailComments(source: String, id: String, detail: JSONObject, site
     } }
     TranslationPage(page) {
         state.SaveableStateProvider(page.parent?.let { "reply:$it" } ?: "root") {
-            Column(Modifier.fillMaxSize()) {
-                Row(Modifier.fillMaxWidth().padding(horizontal=16.dp),verticalAlignment=androidx.compose.ui.Alignment.CenterVertically) {
-                    val heading = page.total?.let {
-                        prefs.tr(if (page.parent == null) "评论 · {count}" else "回复 · {count}", mapOf("count" to it.toString()))
-                    } ?: prefs.tr(if (page.parent == null) "评论" else "回复")
-                    ParkBarTitle(heading)
-                    PageTranslationAction(prefs,page.translationOverride,true) { page.translationOverride=it }
-                    IconButton(onClick = { page.refresh(page.order) }) {
-                        Icon(painterResource(R.drawable.refresh_action), prefs.tr("刷新"))
-                    }
+            val heading = page.total?.let {
+                prefs.tr(if (page.parent == null) "评论 · {count}" else "回复 · {count}", mapOf("count" to it.toString()))
+            } ?: prefs.tr(if (page.parent == null) "评论" else "回复")
+            DetailBarActions(heading) {
+                PageTranslationAction(prefs,page.translationOverride,true) { page.translationOverride=it }
+                IconButton(onClick = { page.refresh(page.order) }) {
+                    Icon(painterResource(R.drawable.refresh_action), prefs.tr("刷新"))
                 }
+            }
+            Column(Modifier.fillMaxSize()) {
                 PullToRefreshBox(isRefreshing=page.pulling,
                     onRefresh={page.refresh(page.order, fromPull=true)}, modifier=Modifier.fillMaxSize()) {
+                    val initialLoad = page.loading && page.rows.isEmpty() && !page.pulling
                     LazyColumn(state=page.list,modifier=Modifier.fillMaxSize(),
                         contentPadding=PaddingValues(start = ParkGap.page, end = ParkGap.page, bottom = ParkGap.page),
                         verticalArrangement=Arrangement.spacedBy(ParkGap.m)) {
@@ -124,17 +126,27 @@ internal fun DetailComments(source: String, id: String, detail: JSONObject, site
                             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                         }
                         items(roots,key={it.getString("id")}) { comment ->
-                            CommentRow(comment,children,emptySet(),images,prefs,translating,onLink) { row,replies ->
-                                stack.add(CommentPage(row.getString("id"),replies))
+                            Surface(
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(ParkRadii.medium),
+                                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                            ) {
+                                Box(Modifier.padding(ParkGap.m)) {
+                                    CommentRow(comment,children,emptySet(),images,prefs,translating,onLink) { row,replies ->
+                                        stack.add(CommentPage(row.getString("id"),replies))
+                                    }
+                                }
                             }
                         }
                         item { when {
-                            page.loading -> { if(!page.pulling) CircularProgressIndicator() }
+                            page.loading -> if (!page.pulling && !initialLoad) InlineLoading()
                             page.failure!=null -> SourceReadFailure(source,page.failure!!,prefs){ if(page.more)page.request() else page.refresh(page.order) }
                             page.more -> TextButton(onClick={page.request()}){Text(prefs.tr("加载更多"))}
-                            page.rows.isEmpty() -> Text(prefs.tr("暂无评论"))
+                            page.rows.isEmpty() -> LibraryEmptyState(prefs, R.drawable.comment_action, "暂无评论", "")
                         } }
                     }
+                    if (initialLoad) PageLoading()
                 }
             }
         }
@@ -153,7 +165,7 @@ private fun CommentRow(row: JSONObject, children: Map<String,List<JSONObject>>, 
     var expanded by rememberSaveable(id){mutableStateOf(false)}
     val parts = row.optJSONArray("body").objects()
     val long = parts.sumOf { it.optString("text").length } > 800
-    Column {
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(ParkGap.xs)) {
         val author=row.optJSONObject("author")
         val name=author?.optString("name").orEmpty()
         FlowRow(horizontalArrangement=Arrangement.spacedBy(6.dp)) {
@@ -192,8 +204,12 @@ private fun CommentRow(row: JSONObject, children: Map<String,List<JSONObject>>, 
             }
             if (long) TextButton(onClick={expanded=!expanded}) { Text(prefs.tr(if(expanded)"收起" else "展开全文")) }
         }
-        if(visited.size<=5) Column(Modifier.padding(start=12.dp)) {
+        if(visited.size<=5 && replies.isNotEmpty()) Column(Modifier.padding(start=ParkGap.m)) {
                 for(child in if(showAll)replies else replies.take(2)) key(child.getString("id")){
+                    HorizontalDivider(
+                        modifier = Modifier.padding(vertical = ParkGap.s),
+                        color = MaterialTheme.colorScheme.outlineVariant
+                    )
                     CommentRow(child,children,visited,images,prefs,translating,onLink,openReplies)
                 }
                 if(replies.size>2) TextButton(onClick={showAll=!showAll}){Text(prefs.tr(if(showAll)"收起回复" else "展开回复"))}

@@ -21,6 +21,17 @@ public struct SearchScope: Sendable {
   public let sites: [InstalledSite]
   public let excluded: Set<String>
   fileprivate let referenceDomains: [String: String]
+
+  public var included: [InstalledSite] { sites.filter { !excluded.contains($0.key) } }
+
+  // Match the active scope locally. Do not rebuild the plugin catalog on every keystroke.
+  public func identifiers(for word: String) async -> [String: String] {
+    var patterns = [String: String]()
+    for site in included where site.detail {
+      if let pattern = site.workIDPattern, !pattern.isEmpty { patterns[site.key] = pattern }
+    }
+    return matchingWorkIds(patterns: patterns, query: word)
+  }
 }
 
 extension ProgressSession {
@@ -36,16 +47,22 @@ extension ProgressSession {
     let raw=String(decoding:try JSONEncoder().encode(canonical),as:UTF8.self)
     try await run {store,_ in try store.savePreference(name:"translateTargets",json:raw)}
   }
-  public func querySuggestions(_ library:SourceLibrary,site:InstalledSite,keyword:String,locale:String)async throws->[SiteQuerySuggestion]{
+  public func querySuggestions(_ library:SourceLibrary,site:InstalledSite,keyword:String,locale:String,
+    confirmation: ManualRead? = nil) async throws -> [SiteQuerySuggestion]{
     let word=keyword.trimmingCharacters(in:.whitespacesAndNewlines)
-    guard site.searchSuggestions,!word.isEmpty,word.utf8.count<=4096 else{return []}
+    guard site.searchSuggestions, !word.isEmpty, word.utf8.count <= 4096,
+          keyword.last?.isWhitespace == false, !word.contains("://") else { return [] }
+    try Task.checkCancellation()
+    let settings = try await privacySettings()
+    guard settings.onlineSearchSuggestions == true, settings.incognito != true else { return [] }
     var dictionary:[Any]=[]
     for language in locale=="zh-Hans" ? [locale] : [locale,"zh-Hans"] {
       if let pack=try await tagDictionary(source:site.key,locale:language),
          let rows=try JSONSerialization.jsonObject(with:Data(pack.suggestions(query:word).utf8)) as? [Any],!rows.isEmpty {dictionary=rows;break}
     }
     let args=try JSONSerialization.data(withJSONObject:[word,["dictionary":dictionary]])
-    let raw=try await siteRead(library,site:site.key,method:.searchSuggestions,arguments:String(decoding:args,as:UTF8.self),confirmation:nil)
+    try Task.checkCancellation()
+    let raw=try await siteRead(library,site:site.key,method:.searchSuggestions,arguments:String(decoding:args,as:UTF8.self),confirmation:confirmation)
     guard let rows=try JSONSerialization.jsonObject(with:Data(raw.utf8)) as? [[String:Any]] else{throw SiteReadError.malformed}
     var seen=Set<String>(),found=[SiteQuerySuggestion]()
     for row in rows {
@@ -67,15 +84,18 @@ extension ProgressSession {
     struct Scope: Decodable, Sendable {
       let aggregateExcluded: [String]?
       let domainOrder: [String]?
+      let hiddenDomains: [String]?
       let homeDimension: String?
       let homeMedia: String?
     }
     let settings = try await preferences(Scope.self)
     let domains = discoveryDomains(order: settings.domainOrder ?? [],
                                    dimension: settings.homeDimension ?? "all", media: settings.homeMedia ?? "all")
-    let referenceCategories = category.map { [$0] } ?? domains
+    let hidden = Set(settings.hiddenDomains ?? [])
+    let referenceCategories = (category.map { [$0] } ?? domains).filter { !hidden.contains($0) }
     var referenceDomains = [String: String]()
     let available = try await installedSites(library).filter { site in
+      guard site.searchEnabled, !hidden.contains(site.category ?? "other") else { return false }
       if metadataOnly {
         guard site.search == true || site.metadataSearch,
               let domain = referenceCategories.first(where: { site.offersReference(in: $0) }) else { return false }
@@ -101,6 +121,7 @@ extension ProgressSession {
 public struct SiteSearchSection: Identifiable, Sendable {
   public let site: InstalledSite
   public var id: String { site.key }
+  public fileprivate(set) var terms: [String] = []
   public fileprivate(set) var items: [SiteWork] = []
   public fileprivate(set) var page = 0
   fileprivate var cursor: String?
@@ -122,6 +143,7 @@ public actor AggregateSearch {
   private let library: SourceLibrary
   private let keyword: String
   private let words: [String]
+  private let autoTranslate: Bool
   private let revealBlocked: Bool
   private let referenceDomains: [String: String]
   private let order: [String]
@@ -130,7 +152,8 @@ public actor AggregateSearch {
   private var running: [String: Task<Void, Never>] = [:]
   private var closed = false
 
-  public init(session: ProgressSession, library: SourceLibrary, keyword: String, scope: SearchScope, revealBlocked: Bool = false, translatedKeywords:[String] = []) {
+  public init(session: ProgressSession, library: SourceLibrary, keyword: String, scope: SearchScope, revealBlocked: Bool = false, translatedKeywords:[String] = [], autoTranslate: Bool = false) {
+    self.autoTranslate = autoTranslate && translatedKeywords.isEmpty
     self.session = session
     self.library = library
     self.keyword = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -138,7 +161,7 @@ public actor AggregateSearch {
     words=([keyword]+translatedKeywords.prefix(8)).map{$0.trimmingCharacters(in:.whitespacesAndNewlines)}.filter{!$0.isEmpty && seen.insert($0.lowercased()).inserted}
     self.revealBlocked = revealBlocked
     referenceDomains = scope.referenceDomains
-    let included = self.keyword.isEmpty ? [] : scope.sites.filter { !scope.excluded.contains($0.key) }
+    let included = self.keyword.isEmpty ? [] : scope.included
     order = included.map(\.key)
     pending = order
     rows = Dictionary(uniqueKeysWithValues: included.map { ($0.key, SiteSearchSection(site: $0)) })
@@ -162,6 +185,22 @@ public actor AggregateSearch {
     schedule()
   }
 
+  /// Reuse the search's keyword lanes, including any page already queued by the result list.
+  public func playbackPage(site: String, page: Int) async throws -> SiteSearchSection {
+    try Task.checkCancellation()
+    guard !closed, let current = rows[site] else { throw CancellationError() }
+    if current.page < page { more(site: site) }
+    while !closed, rows[site]?.busy == true {
+      try Task.checkCancellation()
+      guard let task = running[site] ?? running.values.first else { throw SiteReadError.malformed }
+      await task.value
+    }
+    try Task.checkCancellation()
+    guard !closed, let result = rows[site] else { throw CancellationError() }
+    if let error = result.error, result.page < page { throw error }
+    return result
+  }
+
   public func close() {
     guard !closed else { return }
     closed = true
@@ -183,7 +222,14 @@ public actor AggregateSearch {
     var row = previous
     do {
       var nextLanes=lanes[row.id] ?? [:], pages=[[SiteWork]](),failure:Error?
-      for word in words {
+      if row.terms.isEmpty {
+        row.terms = words
+        if autoTranslate, !row.site.searchLanguage.isEmpty,
+           let translation = try? await session.searchTerms(keyword, language: row.site.searchLanguage, library: library) {
+          row.terms = translation
+        }
+      }
+      for word in row.terms {
         var lane=nextLanes[word] ?? Lane()
         guard lane.more else{continue}
         do {
@@ -191,7 +237,7 @@ public actor AggregateSearch {
           let next=try await session.readSitePage(library,site:row.site,keyword:word,page:lane.page+1,cursor:lane.cursor,
                                             referenceDomain:referenceDomains[row.id],revealBlocked:revealBlocked,strictCursor:true)
           if let c=next.cursor,!c.isEmpty,next.hasNext,!lane.cursors.insert(c).inserted {throw SiteReadError.malformed}
-          if words.count == 1 && row.page == 0 && next.total != nil { row.total = next.total }
+          if row.terms.count == 1 && row.page == 0 && next.total != nil { row.total = next.total }
           lane.page+=1;lane.cursor=next.cursor;lane.more=next.hasNext;nextLanes[word]=lane;pages.append(next.items)
         }catch is CancellationError {throw CancellationError()}catch {failure=error}
       }
@@ -200,7 +246,7 @@ public actor AggregateSearch {
       var ids=Set(row.items.map(\.id))
       for i in 0..<(pages.map(\.count).max() ?? 0) {for group in pages where i<group.count && ids.insert(group[i].id).inserted {row.items.append(group[i])}}
       lanes[row.id]=nextLanes;row.page+=1
-      row.hasNext=words.contains{ nextLanes[$0]?.more != false }
+      row.hasNext=row.terms.contains{ nextLanes[$0]?.more != false }
     } catch { row.error = error }
     guard !closed, !Task.isCancelled else { return }
     row.busy = false

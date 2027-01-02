@@ -117,6 +117,60 @@ struct Source {
     url: Url,
     headers: HeaderMap,
 }
+impl crate::VideoSource {
+    /// Read at most the initial response chunk, even when the server ignores Range.
+    pub async fn check_prefix(
+        self,
+        transport: Arc<Transport>,
+        session: Session,
+        token: &CancellationToken,
+    ) -> Result<(), Error> {
+        if self.hls {
+            return Err(Error::Unavailable);
+        }
+        let source = Source {
+            transport,
+            session,
+            domains: self.domains,
+            url: self.url,
+            headers: self.headers,
+            session_scope: self.session_scope,
+        };
+        let mut response = source.get(0, 4096, token).await.map_err(net_error)?;
+        if !matches!(
+            response.status,
+            StatusCode::OK | StatusCode::PARTIAL_CONTENT
+        ) || (response.status == StatusCode::PARTIAL_CONTENT
+            && !matches!(content_range(&response.headers), Some((0, _, _))))
+        {
+            return Err(Error::Unavailable);
+        }
+        let mime = response
+            .headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|h| h.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if !(mime.starts_with("video/")
+            || mime.starts_with("audio/")
+            || mime.starts_with("application/octet-stream"))
+        {
+            return Err(Error::Unavailable);
+        }
+        let chunk = response
+            .next_chunk()
+            .await
+            .map_err(net_error)?
+            .ok_or(Error::Unavailable)?;
+        if chunk.is_empty()
+            || chunk.iter().copied().find(|b| !b.is_ascii_whitespace()) == Some(b'<')
+        {
+            return Err(Error::Unavailable);
+        }
+        Ok(())
+    }
+}
+
 impl Source {
     async fn get(
         &self,
@@ -230,15 +284,29 @@ impl PlaybackRoute {
         let length = match first.status {
             StatusCode::PARTIAL_CONTENT => {
                 let (start, end, n) = content_range(&first.headers).ok_or(Error::Unavailable)?;
-                if start != 0 || end != 1 {
+                // 部分 CDN 会把首字节探测扩展到对齐块。只缓存实际收到的前缀，
+                // 后续读取仍逐段校验文件总长和版本。
+                if start != 0
+                    || first
+                        .headers
+                        .get(header::CONTENT_LENGTH)
+                        .is_some_and(|length| {
+                            length.to_str().ok().and_then(|v| v.parse::<u64>().ok()) != Some(end)
+                        })
+                {
                     return Err(Error::Unavailable);
                 }
-                let data = first
-                    .next_chunk()
-                    .await
-                    .map_err(net_error)?
-                    .ok_or(Error::Unavailable)?;
-                if data.len() != 1 {
+                let data = loop {
+                    let chunk = first
+                        .next_chunk()
+                        .await
+                        .map_err(net_error)?
+                        .ok_or(Error::Unavailable)?;
+                    if !chunk.is_empty() {
+                        break chunk;
+                    }
+                };
+                if data.len() as u64 > end {
                     return Err(Error::Unavailable);
                 }
                 if let Some(c) = &mut sparse {

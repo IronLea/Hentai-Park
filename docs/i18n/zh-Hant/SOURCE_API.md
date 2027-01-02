@@ -114,6 +114,8 @@ Park.register({
 
 初次最多顯示 20 筆。`reverseSearchMore(continuation)` 依需要解析其餘候選，續載資料僅留在本次查詢的記憶體。瀏覽器上傳由 `reverseSearchResult(page)` 解析同一站點工作階段的結果；只允許已宣告網域、HTTPS 和 443 埠。插件不得保存上傳圖片、回應或憑證，也不得寫入日誌。
 
+Android 和 Windows 可在第二個參數傳入 `{batchSize: 20}`。每批回傳累計的 `{matches, continuation}`，保留既有順序，最後一批回傳完整陣列。沒有第二個參數時仍回傳完整陣列。服務提供的間接連結以 `indirect: true` 標示，不代表已確認出處。
+
 ```js
 return { browser: {
   url: 'https://example.org/',
@@ -159,6 +161,8 @@ return { browser: {
 
 支援匿名存取、但推薦需要登入的源宣告 `anonymousDefaultFeed: 'ranking'`，值必須指向 `feeds` 中實際可匿名存取的入口，優先排行榜。首頁和站點頁在未登入時使用此入口；已登入時使用 `defaultFeed`，使用者明確選擇的分頁維持原選擇。不要把空列表或網路失敗一概視為匿名狀態。
 
+首次載入 `feed(key, req)` 時，支援分批顯示的宿主可提供 `req.onFirstBatch`。外掛可呼叫一次 `req.onFirstBatch?.(items)`，先顯示已通過篩選且順序與最終清單開頭一致的作品。仍須傳回包含這些作品的完整頁面。只有最終結果決定分頁與快取，後續批次失敗時照常拋出錯誤。
+
 ### 選項定義
 
 站點設定中的 `siteUserAgent`、`siteRequestHeaders` 和 `siteCookieImport` 由用戶端保留。外掛無需宣告這些欄位，也無法透過 `this.config` 讀取它們。
@@ -190,6 +194,8 @@ Android 瀏覽器請求會套用支援的站點自訂請求標頭，並拒絕自
 
 `filterOptions(request)` 回傳候選陣列。請求含 `scope: 'feed' | 'search'`、`filter`、`values`；瀏覽另傳 `feed`，搜尋可傳 `keyword`。`values` 只包含宣告的直接上級，不傳帳號、設定或其他篩選項。上級未選擇或為空時不載入子項。
 
+頻道可用 `feeds[].directory` 宣告現有分類目錄。例如 `{option: "category", mode: "page"}` 中的 `option` 必須參照同一頻道的 `select` 或 `multi` 欄位。`page` 先開啟目錄，選擇後再載入作品。`shortcut` 在一般作品清單旁提供目錄入口。相依關係、候選和原始值沿用 `options` 與 `filterOptions`。搜尋、排行榜及權限不變。未宣告時及舊版用戶端沿用原篩選。
+
 搜尋候選依賴關鍵字時宣告 `keywordDependent: true`；關鍵字變化會重設該項及其後代，其他篩選保持選擇。`values` 的上級值只能是字串、數值或布林值，不能是多選陣列。遠端候選名稱不作為固定介面文案翻譯，可使用應用的內容與標籤翻譯功能。
 
 候選最多 500 項，每項為 `{value, label, color?}`；value 為唯一字串或有限數字，label 為非空、無控制字元且不超過 256 字元的原站名稱，color 為六位十六進位顏色。大型目錄應分組後級聯載入，不靜默截斷。原站候選名稱不自動翻譯。
@@ -210,24 +216,24 @@ async filterOptions({scope, feed, filter, keyword, values}) {
 ### 網路
 
 - `network.mode: 'auto'`（預設）：先使用原生 HTTP；HTTPS 同源 GET / HEAD 且無請求體的請求遇到 Cloudflare、HTTP 403、429 或可恢復的連線錯誤時，自動重試一次瀏覽器請求。DNS、TLS、逾時、回應串流及一般 5xx 不啟動瀏覽器，避免增加延遲。目標必須屬於外掛宣告的網域，瀏覽器回退仍受同源與重新導向限制。
-- `network.mode: 'native'`: 強制使用原生 HTTP、持久化 Cookie 和使用者代理。偵測到 Cloudflare 時回傳 `CLOUDFLARE`，可在應用程式內重試；錯誤附有站內驗證位址時，可選擇「去確認」開啟頁面。
+- `network.mode: 'native'`: 強制使用原生 HTTP 和持久化 Cookie。原生端優先使用應用程式內設定的代理，留空時依目標位址遵循系統代理與略過規則，Web 端使用伺服器部署設定。偵測到 Cloudflare 時回傳 `CLOUDFLARE`，可在應用程式內重試；錯誤附有站內驗證位址時，可選擇「去確認」開啟頁面。
 
   文件可在宣告範圍內進行同協定、同連接埠導覽。未指定請求 `origin` 時，使用目標站點 URL 的 origin。回應保留最終 `url`。
 
   自動回退不適用於 `followRedirects: false`、`connectAddress` 或未分類的網路錯誤。瀏覽器對無請求體的 GET / HEAD 一般請求最多嘗試三次，驗證通過後最多額外重發一次；僅恢復連線故障或 HTTP 408、500、502、503、504；429 與逾時不重複請求。一次邏輯請求最多主動導航驗證一次，外層重試不重設次數。瀏覽器啟動、請求、文件讀取與釋放均有等待上限。含自訂 API 請求標頭的讀取使用真正的 `fetch()`，不以一般導航結果取代；重用 HTML 文件時保留錯誤狀態，`responseType: 'base64'` 傳回原始位元組的 base64。
 
+  同源公開 HTML 頁面可標註 `document: true`。Windows 在 `auto` 或 `browser` 模式下可用隔離的無指令碼文件讀取 HTTPS 443 文字 GET。請求不能包含自訂標頭、本文或指定連線位址，且須允許重新導向。其他宿主沿用原策略。此選項不授予額外網域或驗證後重讀權限。
+
 - `network.vpnHint: true`：在中國大陸可能需要 VPN 或代理的站點宣告它，等待超過 8 秒和失敗時提示「可能需要 VPN 或代理」。不要把所有錯誤都歸因於 VPN。
-- `network.confirmation: { selector, readySelector, requiredCookies, auto: { clickSelector, checkSelector?, birthDate? }, message }`: 網站年齡門宣告。`selector` 比對年齡彈窗，`auto.clickSelector` 比對彈窗內唯一的確認按鈕，`readySelector` 比對可存取內容，`requiredCookies` 列出確認後必須存在的 Cookie 名稱。使用者在應用程式入口確認成年後，隱藏瀏覽器才會模擬點擊，並檢查彈窗消失、內容出現、Cookie 寫入及導覽穩定。規則不完整、不符合或無法自動完成時可重試；錯誤提供站內驗證位址時，可選擇「去確認」，手動處理後按完成。確認頁仍受來源網域與 Cookie 分區限制，操作提示不會自動重播原操作。僅限年齡確認，不可用於登入、付款或回覆。
-
-`auto.birthDate` 可宣告 `{dateSelector}` 或 `{yearSelector, monthSelector, daySelector}`。只有本機已確認成年、日期欄位與按鈕唯一且位於同一個同源年齡表單、沒有其他可提交輸入時，框架才填入固定日期 1999-12-31 並提交；不符時不操作，不讀取真實生日。
-
-可選 `auto.checkSelector` 僅勾選年齡門內唯一的核取方塊。問答年齡門可宣告 `auto.questionnaire: {rowSelector, submitSelector, answers: [{question, answer}]}`；僅在應用已確認成年、每題及完整答案精確匹配、全部屬於同一表單且提交按鈕唯一時自動提交。未知或歧義題目不猜測、不提交；不填寫登入或其他表單。
+- `network.confirmation` · `selector`, `readySelector`, `requiredCookies`, `message` — Android、Apple、Windows、Linux 和 Web 依據確認視窗、內容和必要 Cookie 判斷就緒。使用者確認成年後，隔離頁面可執行宣告的同源確認動作，仍可在原站手動操作。文件和網址穩定至少 500 毫秒後，僅允許重試一次原始唯讀請求。跨來源重新導向、工作階段失效或取消均禁止重試。同一次確認流程中，宣告的生日表單最多提交一次。收到 JSON 回應後會重新檢查原頁，不能僅憑回應判定成功。
 - 網路異常附帶安全的 `diagnostics` 欄位 `host`、`transport`、`reason`，區分 TLS 證書、握手、DNS、連線和超時；自動日誌只記錄這幾個白名單欄位。`reason: 'TLS_HANDSHAKE_TERMINATED'` 僅表示原生 `HandshakeException.message` 恰好是 `Connection terminated during handshake`（握手完成前連線中斷，不是證書校驗失敗）；只有 HTTPS、無請求體的 GET / HEAD 遇到它時自動重試一次，其他錯誤都不重試。
 
 ### 圖片
 
 - `imageNetwork: { mode: 'browser', origin, domains }`：圖片域及子域獨立於站點 Cookie 權限，`origin` 可屬於站點域或圖片域。使用 HTTPS 443 和允許的標頭，當 origin 屬於站點宣告域時，同源圖片沿用瀏覽器站點工作階段，跨域請求不帶憑據；外部圖片域與影片請求始終省略憑據，允許授權圖片域之間的重新導向。保留單圖 20 MiB 上限、解密、格式檢查、解碼及站點分區快取；未宣告時使用原生傳輸。 瀏覽器重新導向的平台限制見媒體權限。
-- `imageDecrypt` 宣告 AES-CBC、UTF-8 金鑰與 IV，不維護網域名單。明文圖片直接通過，其他內容解密後必須通過圖片格式驗證才快取。
+- `imageDecrypt` 不維護網域名單，目前支援五種方式：固定 UTF-8 `key`/`iv` 的 AES-CBC（嚴格 PKCS#7 填充）、循環 XOR（`type: 'xor'`，UTF-8 `key` 1–256 位元組；省略 `bytes` 時對 Base64 文字整段循環異或，出現 `bytes` 時對原始二進位前 N 位元組循環異或），以及 `base:<key>:<mime>:<urlsafe-base64-ct>` 文字信封（`type: 'base-envelope'`，以 `SHA-256(<key>)` 作 AES-256-ECB/PKCS#7 金鑰）。`bytes` 出現時（包括 `null`）必須是 1–20971520 的整數，非整數、非數字類型或越界視為無效設定。明文圖片直接通過，其他內容解密後必須通過圖片格式驗證才快取。
+- `aes-cbc-file` — 取 URL 路徑末段第一個點之前的 UTF-8 文字，計算 MD5，以 16 位元組摘要作為 AES-128-CBC 的金鑰和 IV。
+- `aes-ecb` — 固定 UTF-8 金鑰為 16、24 或 32 位元組。兩種模式預設填充為 `padding: "pkcs7"`。 設定 `padding: "none"` 時，密文長度必須是 16 位元組的整數倍。
 
 ```js
 imageDecrypt: {
@@ -252,6 +258,7 @@ media: { mode: 'native', scope: 'session', origin: 'https://example.com' },
 ```
 
 - `media.mode` 為 `'native'` 或 `'browser'`。`media.origin` 必須屬於外掛宣告的站點，使用 HTTPS 預設埠 443，不含使用者憑據、查詢或片段。
+- 瀏覽器模式下，`videos()` 傳回的 `headers.Origin` 可指定本次 HLS 播放的啟動來源。它必須是 `domains` 內的純 HTTPS 來源，省略時使用 `media.origin`。
 - `'native'`：使用獨立且無憑據的客戶端，不讀寫站點 Cookie、Authorization 或代理認證，每次重新導向前檢查目標。只允許 `Referer`、`Origin`、`Accept`、`Accept-Language`；前兩者須屬於宣告的站點域（含語言子域），`Origin` 只含來源 origin。
 - `media.referrerDomains` 為選填，僅限原生影片媒體，最多 16 個有效公網網域（含子網域）。它只為 `Referer` 增加允許的來源，作為上述站點網域限制的明確例外；不擴大 `Origin`、媒體地址、文件導覽或 Cookie 權限，不得用於 `imageNetwork` 或瀏覽器媒體。
 - 響應流式限長並重新校驗響應地址：清單最多 2 MiB，單個分段最多 32 MiB，AES-128 金鑰必須 16 位元組；超限、空響應或不允許的地址一律拒絕。
@@ -417,11 +424,13 @@ WorkItem 的全部欄位，再加：
 - 多集影片在 `detail(id).chapters` 按播放順序返回 `[{ id, title }]`，每個 `id` 必須穩定，不能用畫質或臨時媒體 URL 代替。應用用同一個 ID 選集、記錄進度、下載和續播，並呼叫 `videos(id, episodeId)` 獲取該集資源。單集用 `singleChapterId`，沒有時用 `'_'`。
 - 省略 `format` 時按直鏈 MP4 播放和下載。HLS 必須返回 `format: 'hls'`，並宣告 `media` 許可權。
 - `type: 'video', category: 'live'` 表示公開直播，歸入三次元，首頁與域頁僅顯示圖片卡片。`videos()` 只返回當前公開房間的 HLS；私密、收費或離線房間不得偽造可播放結果。應用使用滾動清單，不恢復或儲存點播進度，也不提供下載。使用者明確開始錄製後，只儲存初始視窗之後的新片段，停止或退出應用即結束，重啟不續錄。錄製使用獨立媒體會話與背景工作，逐段驗證、解密並儲存完整本地清單；斷線重新解析，編碼邊界與長錄製可分卷，失敗保留已儲存內容。僅支援音視訊多工 MPEG-TS，不支援 MAP/fMP4、低延遲 PART、BYTERANGE 或 GAP。
-- 點播要求帶 `#EXT-X-ENDLIST` 的完整、連續 MPEG-TS 或 fMP4 清單；fMP4 僅支援媒體片段之前的單個 `#EXT-X-MAP` 初始化段，不支援初始化段切換或範圍讀取。初始化段和片段都經位址授權、內容驗證與本地重寫，離線播放和匯出必須保留初始化段。直播仍僅支援 MPEG-TS，允許滾動清單與 discontinuity。兩者支援 `METHOD=AES-128`、`KEYFORMAT=identity` 的 CBC/PKCS7 解密，金鑰恰好 16 位元組，媒體 IV 明確提供或由序號推導；加密初始化段須明確提供 IV。金鑰僅留在會話記憶體。不支援 SAMPLE-AES、其他 KEYFORMAT、BYTERANGE、GAP；點播另不支援 discontinuity。非標準的 `#EXT-X-TOKEN` 會被移除。
+- 點播要求帶 `#EXT-X-ENDLIST` 的完整 MPEG-TS 或 fMP4 清單；fMP4 僅支援媒體片段之前的單個 `#EXT-X-MAP` 初始化段，不支援初始化段切換或範圍讀取。初始化段和片段都經位址授權、內容驗證與本地重寫，離線播放和匯出必須保留初始化段。點播與直播皆支援 `#EXT-X-DISCONTINUITY`：原生端按 epoch 在 discontinuity 邊界重建轉封裝上下文與初始化段，直播每次重新整理獨立註冊並保留目前與上一視窗。兩者支援 `METHOD=AES-128`、`KEYFORMAT=identity` 的 CBC/PKCS7 解密，金鑰恰好 16 位元組，媒體 IV 明確提供或由序號推導；加密初始化段須明確提供 IV。金鑰僅留在會話記憶體。不支援 SAMPLE-AES、其他 KEYFORMAT、BYTERANGE、GAP。非標準的 `#EXT-X-TOKEN` 會被移除。
 - HLS 清單與 MPEG-TS 分段支援 PNG `roUd` 封裝（原始或 zlib 壓縮）；框架先解包再解析、驗證或解密，解包後仍受清單 2 MiB、分段 32 MiB 限制。插件繼續回傳 `format: 'hls'`，不需額外權限。
-- 播放時使用只繫結 `127.0.0.1` 的隨機埠和隨機令牌，透過有限 URL 登錄檔按需讀取已驗證的分段，關閉會話即取消請求。HLS 離線下載目前只支援 Android：逐段驗證並儲存 SHA-256，可恢復、可取消，MPEG-TS 最後由 Media3 封裝為 MP4，fMP4 依序儲存初始化段與片段，完整成品才進入離線庫。
+- 播放時使用只繫結 `127.0.0.1` 的隨機埠和隨機令牌，透過有限 URL 登錄檔按需讀取已驗證的分段，關閉會話即取消請求。原生離線下載逐段驗證並儲存 SHA-256，可恢復、可取消：單路 MPEG-TS 封裝為帶 `sidx` 索引的 fMP4 以支援隨機定位，若 `#EXT-X-DISCONTINUITY` 前後初始化參數不相容則改存已解密的本地 `.m3u8` 清單與分段；fMP4 依序儲存初始化段與片段，完整成品才進入離線庫。
 
 ### 小說：`textChapter`
+
+Web、macOS、Linux 和 Windows 混合站點可保留外掛的原有類型，透過作品的 `mediaKind: 'novel'` 和 `textChapter` 提供小說。不同媒體的作品 ID 不得衝突。`characterCount` 是選填的非負整數字數。作品可用 `interactionAvailable: false` 和 `relatedAvailable: false` 分別關閉原站互動及遠端推薦，保留靜態關聯分組。分區或搜尋篩選值可用 `albumAvailable: false` 關閉相簿。省略時沿用站點能力。 Pixiv 僅在宿主宣告 `Park.__native.mixedNovel === true` 時開放小說欄目、搜尋篩選、連結和正文。
 
 小說外掛宣告 `type: 'novel', category: 'novel'`，實現 `textChapter` 後執行時匯出 `capabilities.textChapter: true`。列表和詳情填寫 `mediaKind: 'novel'` 和 `language: 'zh'` 或 `'en'`。沒有真實封面時返回 `cover: ''`，應用顯示文字封面，不請求虛構圖片。
 
@@ -647,6 +656,7 @@ Park.register({
 ### 版本與更新規則
 
 - 外掛必須宣告 minAppVersion（例如 0.9.2），並與官方清單一致。目前 apiVersion 為 2，需要 HentaiPark 0.9.2 或更新版本。更新與網址安裝均在替換前檢查相容性；不相容時保留已安裝外掛。自動提示會區分可更新外掛與需要新版應用程式的外掛。「不再提醒」僅忽略目前列出的應用程式或外掛版本，重新啟動後保留，手動檢查不受影響。
+- `minAppVersion <= appVersion < maxAppVersion`. 只有依賴新版執行環境時才提高最低版本。舊版可忽略網域和診斷宣告。達到版本上限或 API 不符時，應說明原因，避免暗示升級就能解決。
 
 - 版本必須是三段、點分隔、無前導零的非負整數（如 `0.0.1`），逐段按數字比較；不接受缺段、多段或預發布字尾。
 - 官方更新必須提供指令碼 UTF-8 原文的 `sha256`（不修剪空白、不轉換換行），指令碼宣告的 `key`、`version` 必須與索引一致；`apiVersion` 必須與當前應用執行時完全一致，否則拒絕更新。
@@ -701,7 +711,7 @@ node tools/publish_sources.mjs --commit '<SHA>' --channel metadata --output '<�
 
 實作 `comments` 後，執行階段自動匯出 `capabilities.comments`；`resolveContentLink` 與 `searchLink` 分別匯出同名能力。僅宣告已驗證的讀取能力。留言介面不包含發表、提交回覆、按讚或檢舉操作。
 
-官方留言實作包括 Reddit、myfans、Fansly、GalgameX、XVideos、Pornhub Shorties、嗶咔（PicACG）、SpankBang、X / Twitter 和 Telegram；可讀範圍仍由原站權限決定。X / Twitter 和 Telegram 需要登入，Telegram 僅支援開放討論的貼文；無法直接顯示的附件保留準確的原留言連結。
+官方留言實作包括 Reddit、每日大賽、myfans、Fansly、GalgameX、XVideos、Pornhub Shorties、嗶咔（PicACG）、SpankBang、X / Twitter 和 Telegram；可讀範圍仍由原站權限決定。X / Twitter 和 Telegram 需要登入，Telegram 僅支援開放討論的貼文；無法直接顯示的附件保留準確的原留言連結。
 
 ```js
 // WorkItem / WorkDetail / SubscriptionPost: { ..., commentsAvailable?: boolean }
@@ -716,6 +726,10 @@ resolveContentLink(url) // null | {type: 'work', id} | {type: 'search', url} | {
 searchLink(url, request) // WorkPage
 ```
 
+只有宿主（Web、macOS、Linux、Windows）提供 `Park.__native.authorSearch === true` 時，Pixiv 才會註冊 `searchAuthors` 和 `searchLink` 並擴充作者連結。用 `{keyword, page}` 搜尋候選，或用 `{url}` 讀取單一作者與分類。作者獨立於作品，按站內 ID 區分，頭像使用工作階段授權。
+
+`searchAuthors({keyword, page} | {url}) → {items: [{id, name, url, avatar?}], hasNext, total?, tabs?: [{label, url}], selected?}`
+
 - `WorkItem`、`WorkDetail` 和 `SubscriptionPost` 的頂層欄位 `commentsAvailable?: boolean` 表示該作品是否開放留言。嚴格布林值 `false` 隱藏留言入口；`true` 仍要求來源支援 `capabilities.comments`；省略或非布林值表示未知，依來源能力顯示。留言數為 0 不代表關閉留言。讀取時若發現原貼文已關閉留言，拋出 `UNSUPPORTED`，不得以空清單掩蓋。
 - `workId` 使用來源的作品識別；`context` 攜帶原頁面、分集或排行榜脈絡。分集留言須依作品與集數隔離，不得混入其他集。
 - `id` 是來源內穩定、非空的字串；`author.name` 可為空，不得捏造暱稱。正文至少包含非空文字或有效圖片，純圖片留言也須保留。`date` 保留原站顯示文字或 ISO 時間；`likes`、`replyCount` 為非負數，`rating` 為 0–5，`spoiler` 標記劇透。
@@ -726,6 +740,12 @@ searchLink(url, request) // WorkPage
 `Park.comments.html(html, baseUrl)` 將 HTML 轉成安全片段，保留文字、換行、連結、圖片及引用並移除可執行內容；`Park.comments.text(text)` 將純文字中的明確 HTTP(S) 位址拆成連結；`Park.comments.url(value, baseUrl)` 回傳有效 HTTP(S) URL，否則為 null。頭像、個人頁與正文 URL 均不得含 userinfo。框架只顯示結構化內容，不執行原站 HTML；站點解析由外掛負責，請求使用 `this.http`。
 
 `resolveContentLink` 只識別準確網域、已驗證路徑與參數；非本站目標回傳 null。作品使用 `type: 'work'`、原站搜尋使用 `type: 'search'`，其他安全頁面可用 `type: 'external'`。不得將個人頁、留言錨點、日期、樓層或播放時間誤認為作品。`searchLink` 接收完整原站 URL，保留關鍵字、篩選、分類與分頁語意，回傳既有 WorkPage；不得只取關鍵字而丟失其他參數，也不得存取寫入端點。無法識別的連結保留原網頁入口。
+
+## 唯讀隨選影片彈幕
+
+`capabilities.danmaku` · `danmaku(workId, {episodeId, context})` → `{items: [{id, time, text, likes?}]}`
+
+內建播放器預設關閉彈幕，僅在使用者開啟後依作品與分集讀取。時間為本集起點後的秒數。每集最多 10,000 則，使用穩定的字串 ID 和不超過 256 個 UTF-16 碼元的純文字。讀取失敗時拋出錯誤。宿主依時間排序、去重，最多同時顯示四則。
 
 ## 唯讀直播彈幕
 
@@ -763,7 +783,7 @@ liveChatEvent(state, event) {
 - 預覽圖依來源站點用途區分：`images` 接受單一網址字串或 `{url, thumbnail?}`，`url` 是點開後的大圖，`thumbnail` 是預覽區使用的來源縮圖；只有一個網址時兩處共用。依大圖 URL 去重並保留對應縮圖，最多 100 項；兩種網址均執行相同 HTTPS 驗證。列表封面使用來源列表圖，詳情封面使用來源詳情大圖，不猜測檔名或繞過會員權限。圖片物件格式需要應用程式 0.11.0 或更新版本。
 - `metadataMagnets(id)` 回傳最多 500 條 `{url, name, size?, date?, tags?: string[]}`，僅接受有效 `magnet:?xt=urn:btih:...`，依內容雜湊去重。資料與磁鏈分別載入和重試；切換或關閉取消舊請求。只依使用者操作複製或開啟外部應用程式；JAV 搜尋使用真實番號。
 
-`browseLayout: 'list'` 或 `'grid'` 控制站內瀏覽、分類、篩選結果與搜尋。小說預設使用文字列表，文章與社群保留各自內容流，音聲目錄保留真實層級。首頁和領域頁一律使用卡片；缺少封面時使用內容圖示。
+`browseLayout: 'list'` 或 `'grid'` 控制站內瀏覽、分類、篩選結果與搜尋。小說預設使用文字列表，文章與社群保留各自內容流，音聲目錄保留真實層級。首頁和領域頁每站一列，橫向瀏覽。缺少封面時，小說顯示文字書封，音聲顯示精簡資訊卡，其他作品顯示內容圖示。
 
 
 表單 action、隱藏欄位、分頁與重新導向直接依原站解析，不維護路徑、欄位或參數白名單。原生媒體標頭使用 `requestHeaders: {'x-cdn-auth': {scope: 'playback-origin'}}`，不按副檔名限制，僅傳送至目前播放來源已授權的同源資源。
@@ -773,3 +793,28 @@ liveChatEvent(state, event) {
 酒館來源宣告 `type: 'tavern', category: 'tavern'`，列表作品填寫 `mediaKind: 'tavern'` 和 `tavernKind: 'character' | 'lorebook'`。實作 `tavernAsset(id)` 會自動匯出同名能力：回傳完整 JSON 物件 `{kind, format: 'json', data}`，或含標準卡片中繼資料的 PNG `{kind: 'character', format: 'png', url}`。下載位址與每次重新導向必須是宣告域內無憑據的公開 HTTPS；資源上限 12 MiB。不可回傳只有封面的圖片或執行外部腳本。
 
 共用 Rust 服務的用戶端和 Web 服務端也接受角色卡 `{kind: 'character', format: 'charx', url}`。用戶端讀取封裝根目錄的 `card.json`，並存為 JSON 角色卡。用戶端將最多 192 MiB 的封裝寫入暫存檔。解壓後的角色卡上限為 12 MiB。
+
+## 網域優先順序與站點診斷
+
+官方外掛在註冊時宣告以下欄位。舊外掛預設只測試原有 HTTPS 入口。網域不得超出 `domains` 授權。透過 `this.network.origin` 使用指定入口。檢查期間禁止切換入口，`auto` 只會選擇已實作的讀取能力。
+
+```js
+({
+  domains: ['example.com'],
+  network: {
+    purpose: 'browse', fallback: 'manual',
+    endpoints: [
+      {key: 'main', origin: 'https://example.com'},
+      {key: 'east', origin: 'https://east.example.com', diagnostics: {exclude: ['search']}}
+    ]
+  },
+  diagnostics: {
+    speed: {method: 'feed', feed: 'recent'},
+    checks: {auto: true, search: {samples: ['workCode', 'tag', 'author', 'title']}, comments: false}
+  }
+})
+```
+
+在站點設定調整外掛提供的網域順序，儲存後優先使用第一項。還原預設會清除手動排序。可檢查單站或批次檢查已啟用的站點。一鍵測量所有網域的回應時間並檢查外掛支援的頁面，可取消或重試失敗的站點。完整檢查會增加流量，Web 使用伺服器網路。解析網址不代表已播放。檢查不會自動排序、停用站點或上傳圖片。
+
+宣告 `account.required` 時，診斷先呼叫 `account.status()`。未設定憑證時跳過檢查，憑證失效時提示重新登入，登入有效時繼續。已設定但尚未驗證時回傳 `verified:false`。網路錯誤另行顯示。診斷不會自動登入或註冊。

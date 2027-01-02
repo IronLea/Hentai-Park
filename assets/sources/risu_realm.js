@@ -52,12 +52,19 @@
     return /(?:\+18|🔞|\bnsfw\b)/i.test(text);
   }
 
-  function cardItem(card, base, requestedKind) {
+  function cardItem(link, base, requestedKind) {
     let url;
-    try { url = new URL(card.getAttribute('href'), base); } catch (_) { return null; }
+    try { url = new URL(link.getAttribute('href'), base); } catch (_) { return null; }
     if (url.hostname !== 'realm.risuai.net') return null;
     const match = /^\/character\/([A-Fa-f0-9-]{16,100})\/?$/.exec(url.pathname);
     if (!match) return null;
+    // 新版把整卡链接放在标题和封面旁边。只接受一条链接对应一个标题的父节点。
+    let card = link;
+    if (!link.querySelector('h2')) {
+      card = link.parentElement;
+      if (!card || card.querySelectorAll('a[href^="/character/"]').length !== 1 ||
+          card.querySelectorAll('h2').length !== 1) return null;
+    }
     const title = Park.html.text(card.querySelector('h2'));
     if (!title) return null;
     const tags = tagsOf(card);
@@ -77,7 +84,7 @@
       id: kind + ':' + match[1].toLowerCase(),
       title,
       url: url.href,
-      subtitle: body.slice(0, 512),
+      subtitle: body.slice(0, 512).replace(/[\uD800-\uDBFF]$/, ''),
       cover: safeImage(imageValue(card.querySelector('img')), base),
       authors: author.replace(/^By\s+/i, '').trim() ? [author.replace(/^By\s+/i, '').trim()] : [],
       tags,
@@ -118,7 +125,9 @@
       seen.add(item.id);
       items.push(item);
     }
-    if (!items.length && body.length > 10000) {
+    // 空搜索页也包含完整的站点脚本。只有服务端明确返回空卡片列表才算无匹配。
+    if (!items.length && !(keyword && !doc.querySelector('a[href^="/character/"]') &&
+        /\bdata:\s*\{\s*cards:\s*\[\s*\],\s*page:\s*1\s*,/.test(body))) {
       throw Park.error('PARSE', '站点返回了无效结果');
     }
     return {items, page: 1, hasNext: false};
@@ -210,7 +219,7 @@
     },
     key: 'risu_realm',
     name: 'RisuRealm',
-    version: '0.0.5',
+    version: '0.0.9',
     minAppVersion: '0.14.0',
     type: 'tavern',
     category: 'tavern',
@@ -218,7 +227,8 @@
     homepage: SITE,
     domains: ['risuai.net'],
     imageNetwork: {mode: 'browser', origin: SITE, domains: [CDN]},
-    network: {mode: 'auto', origin: SITE, vpnHint: true},
+    diagnostics: {checks: {auto: true}},
+    network: {endpoints: [{key: 'primary', origin: 'https://realm.risuai.net'}], mode: 'auto', origin: SITE, vpnHint: true},
     linkPatterns: ['realm\\.risuai\\.net/character/([A-Fa-f0-9-]{16,100})'],
     idPattern: '^(?:(?:character|lorebook):)?[A-Fa-f0-9-]{16,100}$',
     description: '匿名角色卡与世界书',

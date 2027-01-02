@@ -10,7 +10,7 @@ COPY assets/public-contract.json ./assets/
 COPY assets/i18n ./assets/i18n
 COPY assets/search/TSCharacters.txt ./assets/search/
 COPY assets/sources/index.json ./assets/sources/
-COPY clients/web/packages/domain-model/src/block-vocabulary.json ./clients/web/packages/domain-model/src/block-vocabulary.json
+COPY assets/block-vocabulary.json ./assets/
 # BuildKit checks content, but Cargo can treat older source timestamps as unchanged.
 # Rebuild workspace crates on a layer miss while retaining third-party dependencies.
 RUN --mount=type=cache,id=hpweb-cargo-reg-${TARGETARCH},target=/usr/local/cargo/registry,sharing=locked \
@@ -41,6 +41,7 @@ RUN --mount=type=cache,id=hpweb-pnpm-store,target=/root/.local/share/pnpm/store 
     CI=true pnpm install --prod --frozen-lockfile --offline
 
 FROM deps AS build
+COPY native/park-ffi/src/confirmation.js native/park-ffi/src/verification-ready.js /app/native/park-ffi/src/
 COPY clients/web/packages ./packages
 COPY clients/web/apps ./apps
 COPY clients/web/scripts ./scripts
@@ -56,6 +57,7 @@ ARG TARGETARCH
 ARG APT_MIRROR=""
 ENV NODE_ENV=production HOST=0.0.0.0 PORT=8787 DATA_DIR=/data DOWNLOAD_DIR=/data/downloads WEB_SESSION_MODE=server PLAYWRIGHT_BROWSERS_PATH=/opt/browsers
 WORKDIR /app/clients/web
+COPY --from=build --chown=node:node /app/native/park-ffi/src /app/native/park-ffi/src
 COPY --from=prod-deps --chown=node:node /app/clients/web/node_modules ./node_modules
 COPY --from=prod-deps --chown=node:node /app/clients/web/apps/browser-worker/node_modules ./apps/browser-worker/node_modules
 RUN --mount=type=cache,id=hpweb-apt-${TARGETARCH},target=/var/cache/apt,sharing=locked \

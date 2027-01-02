@@ -26,7 +26,6 @@ public sealed record FavoriteWorkEntry(
     IReadOnlyList<string> Categories,
     long LastRead = 0);
 
-public sealed record MigrationResult(bool Completed, bool KeptOriginalFavorite, int MatchedChapters, int UnmatchedWithProgress);
 
 /// <summary>
 /// Serialized transactional library store aligned with DEVELOPMENT.md:
@@ -37,17 +36,36 @@ public sealed record MigrationResult(bool Completed, bool KeptOriginalFavorite, 
 public sealed class LibraryStore
 {
     private readonly ParkDatabase _db;
+    private readonly Func<string, string?>? _sourceType;
     private readonly SemaphoreSlim _queueGate = new(1, 1);
     private readonly Queue<Func<CancellationToken, Task>> _pendingWrites = new();
+    private long _version;
 
+    public long Version => Volatile.Read(ref _version);
     public event Action<string>? WorkChanged;
     public event Action<LibraryCollection>? CollectionChanged;
 
     public ParkDatabase Database => _db;
 
-    public LibraryStore(ParkDatabase db)
+    public LibraryStore(ParkDatabase db, Func<string, string?>? sourceType = null)
     {
         _db = db;
+        _sourceType = sourceType;
+        CollectionChanged += _ => Interlocked.Increment(ref _version);
+    }
+
+    // 旧版快照可能没有类型。仅在缺失时查站点清单，保留作品自己声明的媒体类型。
+    private WorkItem ReadWork(string source, JsonObject item) =>
+        WorkItem.FromJson(source, item, item["mediaKind"] is null ? _sourceType?.Invoke(source) : null);
+
+    // Some history and favorite snapshots omit the title but retain it in works.title.
+    private WorkItem ReadShelfWork(string source, string id, string snapshot, string? title)
+    {
+        var item = JsonNode.Parse(snapshot) as JsonObject ?? [];
+        item["id"] = id;
+        if (string.IsNullOrWhiteSpace(item["title"]?.GetValue<string>()) && !string.IsNullOrWhiteSpace(title))
+            item["title"] = title;
+        return ReadWork(source, item);
     }
 
     public async Task FlushAsync(CancellationToken ct = default)
@@ -87,13 +105,42 @@ public sealed class LibraryStore
         }
     }
 
-    public async Task SetFavoriteAsync(WorkItem item, bool favorite, IReadOnlyList<string>? categoryNames = null, CancellationToken ct = default)
+    public Task SetFavoriteAsync(WorkItem item, bool favorite, IReadOnlyList<string>? categoryNames = null, CancellationToken ct = default) =>
+        SetFavoriteCoreAsync(item, favorite, categoryNames, false, ct);
+
+    public Task<FavoriteUndo?> ChangeFavoriteWithUndoAsync(WorkItem item, bool favorite, IReadOnlyList<string>? categoryNames = null, CancellationToken ct = default) =>
+        SetFavoriteCoreAsync(item, favorite, categoryNames, true, ct);
+
+    private static async Task<(bool Favorite, long? Time, long[] Categories)> FavoriteStateAsync(
+        SqliteConnection conn, SqliteTransaction tx, WorkItem item, CancellationToken ct)
     {
+        await using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = """
+            SELECT favorite, favorited_at, (SELECT json_group_array(category_id) FROM
+                (SELECT category_id FROM work_categories WHERE source=$src AND work_id=$id ORDER BY category_id))
+            FROM works WHERE source=$src AND id=$id;
+            """;
+        cmd.Parameters.AddWithValue("$src", item.Source);
+        cmd.Parameters.AddWithValue("$id", item.Id);
+        await using var reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+        if (!await reader.ReadAsync(ct).ConfigureAwait(false)) return (false, null, []);
+        return (reader.GetBoolean(0), reader.IsDBNull(1) ? null : reader.GetInt64(1),
+            JsonSerializer.Deserialize<long[]>(reader.GetString(2)) ?? []);
+    }
+
+    private async Task<FavoriteUndo?> SetFavoriteCoreAsync(
+        WorkItem item, bool favorite, IReadOnlyList<string>? categoryNames, bool captureUndo, CancellationToken ct)
+    {
+        FavoriteUndo? change = null;
         var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         await EnqueueWriteAsync(async token =>
         {
             await _db.WriteTransactionAsync(async (conn, tx) =>
             {
+                // Both snapshots must belong to the actual write, not the earlier menu state.
+                var before = captureUndo ? await FavoriteStateAsync(conn, tx, item, token).ConfigureAwait(false) : default;
+                if (captureUndo && before.Favorite == favorite) return;
                 await UpsertWorkSnapshotAsync(conn, tx, item, token).ConfigureAwait(false);
                 await using var cmd = conn.CreateCommand();
                 cmd.Transaction = tx;
@@ -113,11 +160,28 @@ public sealed class LibraryStore
                 {
                     await SetWorkCategoriesInternalAsync(conn, tx, item.Source, item.Id, categoryNames, token).ConfigureAwait(false);
                 }
+                if (captureUndo)
+                {
+                    var after = await FavoriteStateAsync(conn, tx, item, token).ConfigureAwait(false);
+                    change = new FavoriteUndo(item.Source, item.Id, before.Favorite, before.Time, before.Categories,
+                        after.Favorite, after.Time, after.Categories);
+                }
             }, token).ConfigureAwait(false);
         }, ct).ConfigureAwait(false);
 
         WorkChanged?.Invoke(item.Uid);
         CollectionChanged?.Invoke(LibraryCollection.Favorites);
+        return change;
+    }
+
+    public async Task<bool> UndoFavoriteAsync(FavoriteUndo change, CancellationToken ct = default)
+    {
+        await FlushAsync(ct).ConfigureAwait(false);
+        if (!await _db.Progress.UndoFavoriteAsync(change, ct).ConfigureAwait(false)) return false;
+        WorkChanged?.Invoke($"{change.Source}:{change.Work}");
+        CollectionChanged?.Invoke(LibraryCollection.Favorites);
+        if (!change.PreviousCategories.SequenceEqual(change.Categories)) CollectionChanged?.Invoke(LibraryCollection.Categories);
+        return true;
     }
 
     public event Action<string>? ReaderModeChanged;
@@ -182,6 +246,44 @@ public sealed class LibraryStore
         return JsonNode.Parse(await _db.Progress.FavoriteCardStatsAsync(ct).ConfigureAwait(false))!.AsObject();
     }
 
+    public async Task<JsonArray> FavoriteUpdatesAsync(long? category, CancellationToken ct)
+    {
+        await FlushAsync(ct).ConfigureAwait(false);
+        var raw = await _db.Progress.FavoriteUpdatesAsync(category, ct).ConfigureAwait(false);
+        return JsonNode.Parse(raw)!["items"]!.AsArray();
+    }
+
+    // Match library::updates::view, without its 300-row display limit or the work snapshots.
+    public Task<int> UnreadFavoriteUpdatesAsync(CancellationToken ct) =>
+        _db.ReadAsync(async conn =>
+        {
+            const string sql = """
+                SELECT COUNT(*) FROM chapters c
+                JOIN works w ON w.source=c.source AND w.id=c.work_id
+                WHERE w.favorite=1 AND c.read=0 AND c.date_fetch>COALESCE(w.favorited_at,0)
+                """;
+            return Convert.ToInt32(await ParkDatabase.ExecuteScalarAsync(conn, sql, ct).ConfigureAwait(false));
+        }, ct);
+
+    public async Task MarkChaptersReadAsync(WorkItem item, IEnumerable<ChapterInfo> chapters, bool read, CancellationToken ct = default)
+    {
+        await FlushAsync(ct).ConfigureAwait(false);
+        if (AppSettings.Instance.Incognito) throw new InvalidOperationException("incognito_read_state");
+        await _db.MarkChaptersReadAsync(item.Source, item.Id, chapters, read, ct).ConfigureAwait(false);
+        WorkChanged?.Invoke(item.Uid);
+        CollectionChanged?.Invoke(LibraryCollection.Chapters);
+    }
+
+    public async Task<WorkItem> StoredWorkAsync(string source, string id, CancellationToken ct)
+    {
+        var raw = await _db.Progress.StoredWorkAsync(source, id, ct).ConfigureAwait(false)
+            ?? throw new InvalidDataException();
+        return ReadWork(source, JsonNode.Parse(raw)!.AsObject());
+    }
+
+    public Task QueueUpdatesAsync(ChapterKey[] chapters, Dictionary<string, string> types, CancellationToken ct) =>
+        _db.Progress.QueueUpdatesAsync(chapters, types, AppSettings.Instance.DownloadDirectory, ct);
+
     public async Task<HostFavoriteCheck?> BeginFavoriteCheckAsync(long? category, string manifests, CancellationToken ct)
     {
         await FlushAsync(ct).ConfigureAwait(false);
@@ -193,6 +295,8 @@ public sealed class LibraryStore
     {
         var result = await _db.Progress.ApplyFavoriteDetailAsync(batch, index, detail.Item.RawJson.ToJsonString(), ct).ConfigureAwait(false);
         WorkChanged?.Invoke(detail.Item.Uid);
+        // A complete directory can remove an unread chapter even when no new chapter was added.
+        CollectionChanged?.Invoke(LibraryCollection.Chapters);
         return JsonNode.Parse(result)!.AsObject();
     }
 
@@ -205,6 +309,7 @@ public sealed class LibraryStore
     public async Task EditFavoritesAsync(IReadOnlyList<WorkItem> works, FavoriteEdit action, CancellationToken ct = default)
     {
         await FlushAsync(ct).ConfigureAwait(false);
+        if (action is FavoriteEdit.MarkRead && AppSettings.Instance.Incognito) throw new InvalidOperationException("incognito_read_state");
         var targets = works.Select(work => new FavoriteIdentity(work.Source, work.Id)).ToArray();
         await _db.Progress.EditFavoritesAsync(targets, action, ct).ConfigureAwait(false);
         foreach (var work in works) WorkChanged?.Invoke(work.Uid);
@@ -246,7 +351,7 @@ public sealed class LibraryStore
                        (SELECT json_group_array(c.name)
                         FROM work_categories m JOIN categories c ON c.id = m.category_id
                         WHERE m.source = w.source AND m.work_id = w.id) AS cats,
-                       COALESCE(h.time, 0)
+                       COALESCE(h.time, 0), w.title
                 FROM works w
                 LEFT JOIN history h ON h.source = w.source AND h.work_id = w.id
                 WHERE w.favorite = 1
@@ -260,9 +365,8 @@ public sealed class LibraryStore
                 if (!string.IsNullOrEmpty(sourceFilter) && !string.Equals(src, sourceFilter, StringComparison.Ordinal))
                     continue;
 
-                var jsonStr = reader.GetString(2);
-                var obj = JsonNode.Parse(jsonStr) as JsonObject ?? [];
-                var work = WorkItem.FromJson(src, obj);
+                var work = ReadShelfWork(src, reader.GetString(1), reader.GetString(2),
+                    reader.IsDBNull(6) ? null : reader.GetString(6));
                 long? favAt = reader.IsDBNull(3) ? null : reader.GetInt64(3);
 
                 var cats = new List<string>();
@@ -363,6 +467,48 @@ public sealed class LibraryStore
         CollectionChanged?.Invoke(LibraryCollection.Categories);
     }
 
+    // 时钟回拨或还原备份后，队首可能一直重放同一个过期时间。仅冲突时读取对应进度并重试一次。
+    private async Task SaveProgressAsync(ChapterKey key, long now, Func<ChapterProgress, long?> timestamp,
+        Func<long, Task> save, CancellationToken ct)
+    {
+        try
+        {
+            await save(now).ConfigureAwait(false);
+        }
+        catch (StorageException.Conflict)
+        {
+            var saved = await _db.Progress.ReadAsync(key, ct).ConfigureAwait(false);
+            if (saved is null || timestamp(saved) is not long previous || previous < now || previous == long.MaxValue)
+                throw;
+            await save(previous + 1).ConfigureAwait(false);
+        }
+    }
+
+    public async Task RecordWorkVisitAsync(WorkItem item, AppSettings.PlaybackHistoryScope scope)
+    {
+        var settings = AppSettings.Instance;
+        if (!settings.MaySavePlayback(scope) || string.IsNullOrWhiteSpace(item.Id) ||
+            string.IsNullOrWhiteSpace(item.Title)) return;
+
+        // 不传正文、章节目录和临时地址。核心只更新书目和访问时间，保留上次阅读或播放的章节及位置。
+        var fields = new JsonObject { ["id"] = item.Id, ["title"] = item.Title, ["mediaKind"] = item.MediaKind };
+        foreach (var key in new[] { "contentDomain", "cover", "coverImages", "coverAspect", "coverBlurred", "uploaded",
+                     "tags", "authors", "subtitle", "singleChapterId", "voiceNodeType", "workCode", "editions", "interactionAvailable" })
+            if (item.RawJson[key] is { } value && !JsonNode.DeepEquals(value, "")) fields[key] = value.DeepClone();
+        var summary = fields.ToJsonString();
+        // 不让超出核心入口上限的插件数据阻塞后续写入。
+        if (System.Text.Encoding.UTF8.GetByteCount(summary) > 1024 * 1024) return;
+        var saved = false;
+        await EnqueueWriteAsync(async token =>
+        {
+            saved = await _db.Progress.RecordVisitAsync(item.Source, summary,
+                commit => settings.CommitPlaybackIfAllowed(scope, commit), token).ConfigureAwait(false);
+        }).ConfigureAwait(false);
+        if (!saved) return;
+        WorkChanged?.Invoke(item.Uid);
+        CollectionChanged?.Invoke(LibraryCollection.History);
+    }
+
     public async Task RecordReadingProgressAsync(
         WorkItem item,
         string chapterId,
@@ -378,7 +524,10 @@ public sealed class LibraryStore
         await EnqueueWriteAsync(async token =>
         {
             await _db.WriteTransactionAsync((conn, tx) => UpsertWorkSnapshotAsync(conn,tx,item,token),token).ConfigureAwait(false);
-            await _db.Progress.TurnPageAsync(new PageTurn(new ChapterKey(item.Source,item.Id,chapterId),chapterId,chapterTitle,lastPage,pageCount,now),token).ConfigureAwait(false);
+            var key = new ChapterKey(item.Source, item.Id, chapterId);
+            await SaveProgressAsync(key, now, p => p.PageUpdatedMs,
+                time => _db.Progress.SaveReadingProgressAsync(
+                    new PageTurn(key, chapterId, chapterTitle, lastPage, pageCount, time), completed, token), token).ConfigureAwait(false);
         }, ct).ConfigureAwait(false);
 
         WorkChanged?.Invoke(item.Uid);
@@ -394,7 +543,8 @@ public sealed class LibraryStore
         int durationSeconds,
         bool completed,
         CancellationToken ct = default,
-        AppSettings.PlaybackHistoryScope? historyScope = null)
+        AppSettings.PlaybackHistoryScope? historyScope = null,
+        ChapterKey? bundle = null)
     {
         var settings = AppSettings.Instance;
         var scope = historyScope ?? settings.BeginPlaybackHistory();
@@ -405,7 +555,15 @@ public sealed class LibraryStore
         {
             if (!settings.MaySavePlayback(scope)) return;
             await _db.WriteTransactionAsync((conn, tx) => UpsertWorkSnapshotAsync(conn,tx,item,token),token).ConfigureAwait(false);
-            await _db.Progress.SavePositionAsync(new MediaPosition(new ChapterKey(item.Source,item.Id,chapterId),chapterTitle,Math.Max(0,positionSeconds),durationSeconds>0 ? durationSeconds : null,now),token).ConfigureAwait(false);
+            var key = new ChapterKey(item.Source, item.Id, chapterId);
+            var position = new MediaPosition(key, chapterTitle, Math.Max(0, positionSeconds),
+                durationSeconds > 0 ? durationSeconds : null, now);
+            await SaveProgressAsync(key, now, p => p.PositionUpdatedMs,
+                time => settings.MaySavePlayback(scope)
+                    ? bundle == null
+                        ? _db.Progress.SavePositionAsync(position with { UpdatedMs = time }, token)
+                        : _db.Progress.SaveBundlePositionAsync(bundle, position with { UpdatedMs = time }, token)
+                    : Task.CompletedTask, token).ConfigureAwait(false);
         }, ct).ConfigureAwait(false);
 
         WorkChanged?.Invoke(item.Uid);
@@ -528,7 +686,7 @@ public sealed class LibraryStore
         {
             await using var cmd = conn.CreateCommand();
             cmd.CommandText = $"""
-                SELECT h.source, h.work_id, h.time, h.chapter_id, h.chapter_title, h.page, h.page_count, h.position, w.json
+                SELECT h.source, h.work_id, h.time, h.chapter_id, h.chapter_title, h.page, h.page_count, h.position, w.json, w.title
                 FROM history h
                 JOIN works w ON w.source = h.source AND w.id = h.work_id
                 WHERE ($source IS NULL OR h.source = $source)
@@ -554,10 +712,8 @@ public sealed class LibraryStore
             while (await r.ReadAsync(ct).ConfigureAwait(false))
             {
                 var src = r.GetString(0);
-                var obj = JsonNode.Parse(r.GetString(8)) as JsonObject ?? [];
-                obj["id"] = r.GetString(1);
                 list.Add(new HistoryEntry(
-                    WorkItem.FromJson(src, obj),
+                    ReadShelfWork(src, r.GetString(1), r.GetString(8), r.IsDBNull(9) ? null : r.GetString(9)),
                     r.GetInt64(2),
                     r.IsDBNull(3) ? null : r.GetString(3),
                     r.IsDBNull(4) ? null : r.GetString(4),
@@ -567,152 +723,6 @@ public sealed class LibraryStore
             }
             return (IReadOnlyList<HistoryEntry>)list;
         }, ct).ConfigureAwait(false);
-    }
-
-    /// <summary>
-    /// Unambiguous 1:1 chapter migration per DEVELOPMENT.md:
-    /// Retains original favorite whenever any progressed chapter cannot be uniquely matched on target.
-    /// </summary>
-    public async Task<MigrationResult> MigrateWorkAsync(
-        WorkDetail fromDetail,
-        WorkDetail toDetail,
-        CancellationToken ct = default)
-    {
-        await FlushAsync(ct).ConfigureAwait(false);
-        var fromProgress = await GetChapterProgressAsync(fromDetail.Item.Source, fromDetail.Item.Id, ct).ConfigureAwait(false);
-        var toProgress = await GetChapterProgressAsync(toDetail.Item.Source, toDetail.Item.Id, ct).ConfigureAwait(false);
-
-        var toTitleGroups = toDetail.EffectiveChapters
-            .GroupBy(c => c.Title.Trim(), StringComparer.OrdinalIgnoreCase)
-            .Where(g => !string.IsNullOrEmpty(g.Key) && g.Count() == 1)
-            .ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
-
-        var fromTitleCounts = fromDetail.EffectiveChapters
-            .GroupBy(c => c.Title.Trim(), StringComparer.OrdinalIgnoreCase)
-            .ToDictionary(g => g.Key, g => g.Count(), StringComparer.OrdinalIgnoreCase);
-
-        var matched = new List<(ChapterProgressSnapshot Src, ChapterInfo Dst)>();
-        var unmatchedWithProgress = 0;
-
-        foreach (var srcCh in fromDetail.EffectiveChapters)
-        {
-            if (!fromProgress.TryGetValue(srcCh.Id, out var snap)) continue;
-            var hasProgress = snap.Read || snap.ProgressUpdatedAt is not null || snap.PositionUpdatedAt is not null;
-            if (!hasProgress) continue;
-
-            var titleKey = srcCh.Title.Trim();
-            if (!string.IsNullOrEmpty(titleKey) &&
-                fromTitleCounts.TryGetValue(titleKey, out var count) && count == 1 &&
-                toTitleGroups.TryGetValue(titleKey, out var dstCh))
-            {
-                matched.Add((snap, dstCh));
-            }
-            else if (fromDetail.EffectiveChapters.Count == 1 && toDetail.EffectiveChapters.Count == 1)
-            {
-                matched.Add((snap, toDetail.EffectiveChapters[0]));
-            }
-            else
-            {
-                unmatchedWithProgress++;
-            }
-        }
-
-        var keepOriginal = unmatchedWithProgress > 0;
-        await EnqueueWriteAsync(async token =>
-        {
-            await _db.WriteTransactionAsync(async (conn, tx) =>
-            {
-                await UpsertWorkSnapshotAsync(conn, tx, toDetail.Item, token).ConfigureAwait(false);
-
-                // Copy favorite & categories
-                await using (var copyFav = conn.CreateCommand())
-                {
-                    copyFav.Transaction = tx;
-                    copyFav.CommandText = """
-                        UPDATE works SET favorite = 1, favorited_at = COALESCE(favorited_at, $now)
-                        WHERE source = $toSrc AND id = $toId;
-                        """;
-                    copyFav.Parameters.AddWithValue("$now", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
-                    copyFav.Parameters.AddWithValue("$toSrc", toDetail.Item.Source);
-                    copyFav.Parameters.AddWithValue("$toId", toDetail.Item.Id);
-                    await copyFav.ExecuteNonQueryAsync(token).ConfigureAwait(false);
-                }
-
-                await using (var copyCats = conn.CreateCommand())
-                {
-                    copyCats.Transaction = tx;
-                    copyCats.CommandText = """
-                        INSERT OR IGNORE INTO work_categories (source, work_id, category_id)
-                        SELECT $toSrc, $toId, category_id FROM work_categories
-                        WHERE source = $fromSrc AND work_id = $fromId;
-                        """;
-                    copyCats.Parameters.AddWithValue("$toSrc", toDetail.Item.Source);
-                    copyCats.Parameters.AddWithValue("$toId", toDetail.Item.Id);
-                    copyCats.Parameters.AddWithValue("$fromSrc", fromDetail.Item.Source);
-                    copyCats.Parameters.AddWithValue("$fromId", fromDetail.Item.Id);
-                    await copyCats.ExecuteNonQueryAsync(token).ConfigureAwait(false);
-                }
-
-                foreach (var (srcSnap, dstInfo) in matched)
-                {
-                    toProgress.TryGetValue(dstInfo.Id, out var curDst);
-                    var sel = ProgressMerge.Select(
-                        srcSnap.ProgressUpdatedAt,
-                        srcSnap.PositionUpdatedAt,
-                        curDst?.ProgressUpdatedAt,
-                        curDst?.PositionUpdatedAt);
-
-                    var read = curDst is null ? srcSnap.Read : (sel.Read ? srcSnap.Read : curDst.Read);
-                    var lastPage = curDst is null || sel.Comic ? srcSnap.LastPage : curDst.LastPage;
-                    var pageCount = curDst is null || sel.Comic ? srcSnap.PageCount : curDst.PageCount;
-                    var progAt = curDst is null || sel.Comic ? srcSnap.ProgressUpdatedAt : curDst.ProgressUpdatedAt;
-                    var pos = curDst is null || sel.Video ? srcSnap.Position : curDst.Position;
-                    var dur = curDst is null || (sel.Video && srcSnap.Duration > 0) ? srcSnap.Duration : curDst.Duration;
-                    var posAt = curDst is null || sel.Video ? srcSnap.PositionUpdatedAt : curDst.PositionUpdatedAt;
-
-                    await using var chUpsert = conn.CreateCommand();
-                    chUpsert.Transaction = tx;
-                    chUpsert.CommandText = """
-                        INSERT INTO chapters (source, work_id, chapter_id, title, "read", last_page, page_count, progress_updated_at, position, duration, position_updated_at)
-                        VALUES ($src, $wid, $cid, $title, $read, $lp, $pc, $pat, $pos, $dur, $posat)
-                        ON CONFLICT(source, work_id, chapter_id) DO UPDATE SET
-                            "read" = excluded."read",
-                            last_page = excluded.last_page,
-                            page_count = excluded.page_count,
-                            progress_updated_at = excluded.progress_updated_at,
-                            position = excluded.position,
-                            duration = excluded.duration,
-                            position_updated_at = excluded.position_updated_at;
-                        """;
-                    chUpsert.Parameters.AddWithValue("$src", toDetail.Item.Source);
-                    chUpsert.Parameters.AddWithValue("$wid", toDetail.Item.Id);
-                    chUpsert.Parameters.AddWithValue("$cid", dstInfo.Id);
-                    chUpsert.Parameters.AddWithValue("$title", dstInfo.Title);
-                    chUpsert.Parameters.AddWithValue("$read", read ? 1 : 0);
-                    chUpsert.Parameters.AddWithValue("$lp", lastPage);
-                    chUpsert.Parameters.AddWithValue("$pc", pageCount);
-                    chUpsert.Parameters.AddWithValue("$pat", progAt is { } pa ? pa : DBNull.Value);
-                    chUpsert.Parameters.AddWithValue("$pos", pos);
-                    chUpsert.Parameters.AddWithValue("$dur", dur);
-                    chUpsert.Parameters.AddWithValue("$posat", posAt is { } psa ? psa : DBNull.Value);
-                    await chUpsert.ExecuteNonQueryAsync(token).ConfigureAwait(false);
-                }
-
-                if (!keepOriginal)
-                {
-                    await using var unfavorite = conn.CreateCommand();
-                    unfavorite.Transaction = tx;
-                    unfavorite.CommandText = "UPDATE works SET favorite = 0, favorited_at = NULL WHERE source = $s AND id = $i;";
-                    unfavorite.Parameters.AddWithValue("$s", fromDetail.Item.Source);
-                    unfavorite.Parameters.AddWithValue("$i", fromDetail.Item.Id);
-                    await unfavorite.ExecuteNonQueryAsync(token).ConfigureAwait(false);
-                }
-            }, token).ConfigureAwait(false);
-        }, ct).ConfigureAwait(false);
-
-        CollectionChanged?.Invoke(LibraryCollection.Favorites);
-        CollectionChanged?.Invoke(LibraryCollection.Chapters);
-        return new MigrationResult(!keepOriginal, keepOriginal, matched.Count, unmatchedWithProgress);
     }
 
     internal static async Task UpsertWorkSnapshotAsync(SqliteConnection conn, SqliteTransaction tx, WorkItem item, CancellationToken ct)
@@ -725,7 +735,12 @@ public sealed class LibraryStore
             ON CONFLICT(source, id) DO UPDATE SET
                 title = CASE WHEN excluded.title <> '' THEN excluded.title ELSE works.title END,
                 cover = CASE WHEN excluded.cover <> '' THEN excluded.cover ELSE works.cover END,
-                json = excluded.json;
+                json = CASE
+                    WHEN json_extract(excluded.json, '$.mediaKind') IS NOT NULL THEN excluded.json
+                    WHEN NOT json_valid(works.json) THEN excluded.json
+                    WHEN json_type(works.json, '$.mediaKind') = 'text'
+                        THEN json_set(excluded.json, '$.mediaKind', json_extract(works.json, '$.mediaKind'))
+                    ELSE excluded.json END;
             """;
         cmd.Parameters.AddWithValue("$src", item.Source);
         cmd.Parameters.AddWithValue("$id", item.Id);
@@ -774,42 +789,5 @@ public sealed class LibraryStore
             map.Parameters.AddWithValue("$name", name.Trim());
             await map.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
         }
-    }
-
-    private static async Task UpsertHistoryInternalAsync(
-        SqliteConnection conn,
-        SqliteTransaction tx,
-        string source,
-        string workId,
-        long timeMs,
-        string? chapterId,
-        string? chapterTitle,
-        int page,
-        int pageCount,
-        int? position,
-        CancellationToken ct)
-    {
-        await using var cmd = conn.CreateCommand();
-        cmd.Transaction = tx;
-        cmd.CommandText = """
-            INSERT INTO history (source, work_id, time, chapter_id, chapter_title, page, page_count, position)
-            VALUES ($src, $wid, $time, $cid, $ctitle, $page, $pcount, $pos)
-            ON CONFLICT(source, work_id) DO UPDATE SET
-                time = excluded.time,
-                chapter_id = excluded.chapter_id,
-                chapter_title = excluded.chapter_title,
-                page = excluded.page,
-                page_count = excluded.page_count,
-                position = excluded.position;
-            """;
-        cmd.Parameters.AddWithValue("$src", source);
-        cmd.Parameters.AddWithValue("$wid", workId);
-        cmd.Parameters.AddWithValue("$time", timeMs);
-        cmd.Parameters.AddWithValue("$cid", chapterId is not null ? chapterId : DBNull.Value);
-        cmd.Parameters.AddWithValue("$ctitle", chapterTitle is not null ? chapterTitle : DBNull.Value);
-        cmd.Parameters.AddWithValue("$page", Math.Max(0, page));
-        cmd.Parameters.AddWithValue("$pcount", Math.Max(0, pageCount));
-        cmd.Parameters.AddWithValue("$pos", position is { } p ? p : DBNull.Value);
-        await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
     }
 }

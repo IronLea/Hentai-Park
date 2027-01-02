@@ -16,6 +16,8 @@ pub enum Error {
     Script,
     #[error("CONFIG")]
     Config,
+    #[error("INCOMPATIBLE")]
+    Incompatible,
     #[error("UNSUPPORTED")]
     Unsupported,
     #[error("NETWORK")]
@@ -29,6 +31,10 @@ pub enum Error {
     #[error("LIMIT")]
     Limit,
     #[error("BLOCKED")]
+    AddressRejected,
+    #[error("NETWORK")]
+    Proxy,
+    #[error("BLOCKED")]
     Blocked,
     #[error("STORAGE")]
     Storage,
@@ -39,6 +45,7 @@ pub struct Invocation {
     pub(crate) cancelled: CancellationToken,
     pub(crate) read_scope: Option<std::sync::Arc<park_net::ReadScope>>,
     deadline: Instant,
+    hidden_at_start: Option<Duration>,
 }
 impl Invocation {
     pub fn child(timeout: Duration, parent: &CancellationToken) -> Self {
@@ -46,6 +53,7 @@ impl Invocation {
             cancelled: parent.child_token(),
             read_scope: None,
             deadline: Instant::now() + timeout,
+            hidden_at_start: None,
         }
     }
     pub fn new(timeout: Duration) -> Self {
@@ -53,6 +61,7 @@ impl Invocation {
             cancelled: CancellationToken::new(),
             read_scope: None,
             deadline: Instant::now() + timeout,
+            hidden_at_start: None,
         }
     }
     pub fn cancel(&self) {
@@ -70,14 +79,28 @@ impl Invocation {
                 .is_some_and(|scope| !scope.active())
         {
             Err(Error::Cancelled)
-        } else if Instant::now() >= self.deadline {
+        } else if self.remaining().is_zero() {
             Err(Error::Timeout)
         } else {
             Ok(())
         }
     }
-    pub(crate) fn remaining(&self) -> Duration {
-        self.deadline.saturating_duration_since(Instant::now())
+    pub fn foreground(mut self) -> Self {
+        self.hidden_at_start.get_or_insert_with(crate::hidden_time);
+        self
+    }
+
+    pub fn uses_foreground_time(&self) -> bool {
+        self.hidden_at_start.is_some()
+    }
+
+    pub fn remaining(&self) -> Duration {
+        let pause = self.hidden_at_start.map_or(Duration::ZERO, |start| {
+            crate::hidden_time()
+                .saturating_sub(start)
+                .min(crate::foreground::MAX_PAUSE)
+        });
+        (self.deadline + pause).saturating_duration_since(Instant::now())
     }
 }
 
@@ -253,6 +276,8 @@ impl SourceRuntime {
                         let reason = match error {
                             Error::Connection => Some("CONNECTION"),
                             Error::Dns => Some("DNS"),
+                            Error::AddressRejected => Some("PRIVATE_ADDRESS"),
+                            Error::Proxy => Some("PROXY"),
                             Error::ReceiveTimeout => Some("RECEIVE_TIMEOUT"),
                             _ => None,
                         };
@@ -280,6 +305,9 @@ impl SourceRuntime {
             let timers:Function = ctx.eval(include_str!("host.js"))?;
             ctx.eval::<(),_>(browser_apis)?;
             ctx.eval::<(),_>(include_str!("../../../assets/runtime/park_runtime.js"))?;
+            // 仅已接入作者浏览和混合站点小说阅读的宿主在插件注册前声明能力。
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            ctx.eval::<(),_>("Park.__native.authorSearch = true; Park.__native.mixedNovel = true;")?;
             ctx.eval::<(),_>(script)?;
             let value=if let Some(wait)=install {
                 let setup:Function=ctx.eval("(key,state,install) => { if (Park.__pending?.key !== key) throw Error(); return Park.setup(key, JSON.parse(state), {waitForInit:install}).then(JSON.stringify) }")?;
@@ -328,14 +356,17 @@ impl SourceRuntime {
         if !self.reusable {
             return Err(Error::Cancelled);
         }
+        let encoded_args = serde_json::to_string(args).map_err(|_| Error::Script)?;
         *self.active.borrow_mut() = call.clone();
         let result = self.context.with(|ctx| -> rquickjs::Result<String> {
-            let invoke: Function =
-                ctx.eval("(k,m,args) => Park.invoke(k,m,JSON.parse(args)).then(JSON.stringify)")?;
+            let invoke: Function = ctx.eval(r#"(async (k,m,args) => {
+                const result = await Park.__invokeEncoded(k,m,JSON.parse(args));
+                return result.ok ? '{"ok":true,"value":' + result.json + '}' : JSON.stringify(result);
+            })"#)?;
             let promise: Promise = invoke.call((
                 self.key.as_str(),
                 method,
-                Value::Array(args.to_vec()).to_string(),
+                encoded_args,
             ))?;
             settle(
                 &ctx,
@@ -390,6 +421,129 @@ impl SourceRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diagnostics_check_required_sessions_before_reading_pages() {
+        struct Offline;
+        impl Capabilities for Offline {
+            fn call(&self, _: &str, op: &str, _: Value, _: &Invocation) -> Result<Value, Error> {
+                panic!("unexpected host call: {op}");
+            }
+        }
+        let script = r#"Park.register({
+            key:'sample', name:'Sample', homepage:'https://example.com', domains:['example.com'],
+            feeds:[{key:'home'}], defaultFeed:'home', diagnostics:{checks:{auto:true}},
+            account:{required:true, async status() {
+                if (this.config.mode==='offline') throw Park.error('NETWORK','');
+                return {configured:this.config.mode!=='missing', verified:this.config.mode!=='unverified',
+                        loggedIn:['active','expired'].includes(this.config.mode)};
+            }},
+            async feed() {
+                if (this.config.mode==='expired') throw Park.error('LOGIN_REQUIRED','');
+                return {items:[{id:'1',title:'Sample'}]};
+            }
+        });"#;
+        let call = || Invocation::new(Duration::from_secs(5));
+        let polyfills =
+            std::fs::read_to_string("../../clients/web/assets/runtime/polyfills.js").unwrap();
+        for (mode, code) in [
+            ("missing", "NO_CREDENTIALS"),
+            ("invalid", "INVALID_CREDENTIALS"),
+            ("unverified", "AUTH_UNVERIFIED"),
+            ("offline", "NETWORK"),
+            ("active", "OK"),
+            ("expired", "INVALID_CREDENTIALS"),
+        ] {
+            let mut engine = SourceRuntime::open(
+                "sample",
+                script,
+                &polyfills,
+                &json!({"settings":{"mode":mode},"data":{}}),
+                Rc::new(Offline),
+                call(),
+                false,
+            )
+            .unwrap();
+            for options in [json!({"speed":true}), json!({"pages":true,"full":true})] {
+                let reply = engine.invoke("diagnose", &[options], call()).unwrap();
+                let steps = reply["value"][0]["steps"].as_array().unwrap();
+                assert_eq!(steps[0]["code"], code, "{mode}: {reply}");
+                if !matches!(mode, "active" | "expired") {
+                    assert_eq!(steps.len(), 1);
+                    assert_eq!(steps[0]["name"], "account");
+                    assert!(steps[0].get("ms").is_none());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn diagnoses_selected_routes_without_persisting_samples_or_retrying_writes() {
+        struct Offline;
+        impl Capabilities for Offline {
+            fn call(&self, _: &str, op: &str, args: Value, _: &Invocation) -> Result<Value, Error> {
+                if op == "persist" && args == json!({"data":{},"flush":true}) {
+                    return Ok(Value::Null);
+                }
+                panic!("unexpected host call: {op}");
+            }
+        }
+        let script = r#"Park.register({
+            key:'sample', name:'Sample', homepage:'https://example.com', domains:['example.com'],
+            feeds:[{key:'home'}, {key:'fast'}], defaultFeed:'home',
+            network:{fallback:'readonly',endpoints:[
+              {key:'main',origin:'https://example.com'},
+              {key:'second',origin:'https://second.example.com'}
+            ]},
+            diagnostics:{checks:{auto:true},speed:{method:'feed',feed:'fast'}},
+            async feed(key) {
+                if (!this.network.pinned || this.network.allowFallback) throw Error();
+                this.store.set('seen',key);
+                if (this.network.origin==='https://example.com')
+                    return this.http.post(this.network.origin+'/write',{body:'example'});
+                return {items:[{id:key,title:'Sample',cover:'https://example.com/hidden'}]};
+            },
+            async detail(id) { return {id,title:id==='home'?'Sample':''}; }
+        });"#;
+        let call = || Invocation::new(Duration::from_secs(5));
+        let polyfills =
+            std::fs::read_to_string("../../clients/web/assets/runtime/polyfills.js").unwrap();
+        let mut engine = SourceRuntime::open(
+            "sample",
+            script,
+            &polyfills,
+            &json!({"settings":{"siteEndpointOrder":"removed,second,second"},"data":{}}),
+            Rc::new(Offline),
+            call(),
+            false,
+        )
+        .unwrap();
+        for (speed, pages) in [(true, true), (true, false), (false, true)] {
+            let opts = json!({"speed":speed,"pages":pages,"checks":["detail","cover"]});
+            let reply = engine.invoke("diagnose", &[opts], call()).unwrap();
+            assert_eq!(reply["ok"], true, "{reply}");
+            let routes = reply["value"].as_array().unwrap();
+            assert_eq!(routes.len(), 1);
+            assert_eq!(routes[0]["key"], "second");
+            let steps = routes[0]["steps"].as_array().unwrap();
+            assert_eq!(steps.len(), usize::from(speed) + 3 * usize::from(pages));
+            assert!(steps.iter().all(|s| s["ms"].is_number() == speed));
+            assert!(steps
+                .iter()
+                .all(|s| s["code"] == "OK" || s["code"] == "RESOLVED"));
+            assert!(!reply.to_string().contains("hidden"));
+        }
+        let reply = engine
+            .invoke("diagnose", &[json!({"all":true,"pages":true})], call())
+            .unwrap();
+        assert_eq!(reply["value"][1]["steps"][0]["code"], "UNSUPPORTED");
+        let invalid = json!({"endpoint":"unknown","speed":true});
+        assert_eq!(
+            engine.invoke("diagnose", &[invalid], call()).unwrap()["ok"],
+            false
+        );
+        engine.flush(call()).unwrap();
+    }
 
     #[test]
     fn parses_dense_html_without_oom() {

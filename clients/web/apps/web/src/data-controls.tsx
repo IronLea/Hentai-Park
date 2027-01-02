@@ -1,5 +1,8 @@
+import { useSessionSound } from './playback-session.js';
+import { historyConflictMessage } from './shared/history-removal.js';
+import { HistoryRemovalDetails } from './shared/history-removal-details.js';
 import { uuid } from './uuid.js';
-import { useCallback, useContext, useEffect, useRef, useState } from 'react';
+import { useCallback, useContext, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { confirmAction } from '@hentai-park/design-system';
 import { api, ApiError, historyScopeKey, request, type DownloadTask, type HistoryEntry, type LocalPage, type OfflineContent } from './api.js';
 import {sharedStateStore, useMediaLifecycle, type ProgressState} from './native.js';
@@ -7,6 +10,7 @@ import { CategoryCatalog } from './app/app-context.js';
 import { FilePicker } from './file-picker.js';
 import { FileActionsDialog } from './file-actions-dialog.js';
 import { t } from './i18n.js';
+import { ReadingChrome, useReadingChrome } from './reading-chrome.js';
 import { ImageReaderLayout } from './image-reader-layout.js';
 import { cropComicMargins, restoreImage } from './image-transform.js';
 import { MediaSurface } from './media-surface.js';
@@ -56,18 +60,38 @@ function Notice({ error, notice }: { error?: string; notice?: string }) {
   return error ? <p role="alert">{error}</p> : notice ? <p role="status">{notice}</p> : null;
 }
 
-export function LocalImage({ page, onFailure, cropMargins = false, onImageState, onUserRetry }: { page: LocalPage; onFailure?: () => void; cropMargins?: boolean;
+export function LocalImage({ page, onFailure, active = true, cropMargins = false, onImageState, onUserRetry }: { page: LocalPage; active?: boolean; onFailure?: () => void; cropMargins?: boolean;
   onUserRetry?: (page: LocalPage) => void;
-  onImageState?: (page: LocalPage, image: HTMLImageElement, ready: boolean) => void }) {
+  onImageState?: (page: LocalPage, image: HTMLImageElement, ready: boolean, aspect?: number) => void }) {
   const canvas = useRef<HTMLCanvasElement>(null);
   const imageRef = useRef<HTMLImageElement>(null);
   const [canvasReady, setCanvasReady] = useState(false);
   const [error, setError] = useState('');
   const needsCanvas = Boolean(page.transform || cropMargins);
-  useEffect(() => { if (error) onFailure?.(); }, [error, onFailure]);
+  const [aspect, setAspect] = useState<number>();
+  const [loaded, setLoaded] = useState(false);
+  useEffect(() => {
+    if (!active) { setLoaded(false); return; }
+    if (!onImageState || loaded || error) return;
+    const timer = window.setTimeout(() => setError(t('请求超时，请重试。')), 45000);
+    return () => window.clearTimeout(timer);
+  }, [active, loaded, error, page.url, !!onImageState]);
+  const callback = useRef(onImageState);
+  callback.current = onImageState;
+  useLayoutEffect(() => {
+    const image = imageRef.current;
+    if (!image) return;
+    return () => callback.current?.(page, image, false);
+  }, [page.index, page.url, active]);
+  useEffect(() => { if (active && error) onFailure?.(); }, [active, error, onFailure]);
+  useEffect(() => { if (!active) setCanvasReady(false); }, [active]);
 
+  // Keep the measured height in the document, release the decoded image and canvas.
+  const size = aspect ? { aspectRatio: String(aspect) } : undefined;
+  if (!active) return <div className="authorized-image" style={size} />;
   return (
-    <div className="authorized-image">
+    <div className="authorized-image" style={size}>
+      {onImageState && !loaded && !error ? <div className="reader-image-loading" role="status">{t('正在加载')}</div> : null}
       {error && !onFailure ? (
         <p role="alert">
           {error}
@@ -102,20 +126,29 @@ export function LocalImage({ page, onFailure, cropMargins = false, onImageState,
         crossOrigin={needsCanvas ? 'use-credentials' : undefined}
         alt={needsCanvas && canvasReady ? '' : t('离线漫画第') + (page.index + 1) + t('页')}
         hidden={needsCanvas && canvasReady}
-        loading="lazy"
+        loading={onImageState ? "eager" : "lazy"}
         style={{ maxWidth: '100%', height: 'auto', visibility: page.transform && !canvasReady ? 'hidden' : undefined }}
         onLoad={async (event) => {
           const image = event.currentTarget;
           try {
             if (onImageState) await image.decode();
             if (!image.isConnected) return;
+            let rendered: HTMLImageElement | HTMLCanvasElement = image;
             if (page.transform && canvas.current) {
               restoreImage(canvas.current, image, page.transform);
+              rendered = canvas.current;
               setCanvasReady(true);
             } else if (cropMargins && canvas.current) {
-              setCanvasReady(cropComicMargins(canvas.current, image));
+              const cropped = cropComicMargins(canvas.current, image);
+              if (cropped) rendered = canvas.current;
+              setCanvasReady(cropped);
             }
-            onImageState?.(page, image, true);
+            const ratio = rendered instanceof HTMLCanvasElement
+              ? rendered.width / rendered.height : image.naturalWidth / image.naturalHeight;
+            if (onImageState) setAspect(ratio);
+            setLoaded(true);
+            setError('');
+            onImageState?.(page, image, true, ratio);
           } catch (reason) {
             if (!image.isConnected) return;
             onImageState?.(page, image, false);
@@ -131,12 +164,17 @@ export function LocalImage({ page, onFailure, cropMargins = false, onImageState,
   );
 }
 
-type OfflineProgress = {page?:number;pageCount?:number;position?:number;duration?:number};
-type MediaSave = {onFailure?: () => void; active?: boolean; position?:number; onProgress?: (state:ProgressState) => void};
-export function OfflineMedia({ url, audio, position, onProgress, onFailure, active = true }: { url: string; audio: boolean } & MediaSave) {
+type OfflineProgress = {page?:number;comicFinished?:boolean;pageCount?:number;position?:number;duration?:number};
+type MediaSave = {onMedia?: (media: HTMLMediaElement | null) => void; video?: boolean; autoResume?: boolean; onFailure?: () => void; active?: boolean; position?:number; onProgress?: (state:ProgressState) => void};
+export function OfflineMedia({ url, audio, onMedia, position, onProgress, onFailure, active = true, autoResume }: { url: string; audio: boolean } & MediaSave) {
   const [media,setMedia] = useState<HTMLMediaElement | null>(null);
   const [error, setError] = useState('');
-  useMediaLifecycle(media,url,onProgress);
+  useSessionSound(media,active && !onMedia);
+  useMediaLifecycle(active ? media : null,url,onProgress);
+  useEffect(() => {
+    onMedia?.(media);
+    return () => onMedia?.(null);
+  }, [media, onMedia]);
   useEffect(() => { if (error) onFailure?.(); }, [error, onFailure]);
   useEffect(() => { if (!active) media?.pause(); }, [active, media]);
   const resume = useRef(position);
@@ -145,9 +183,10 @@ export function OfflineMedia({ url, audio, position, onProgress, onFailure, acti
     let dispose: (() => void) | undefined;
     const controller = new AbortController();
     const restore = () => {
-      if (media && resume.current && media.currentTime === 0 && Number.isFinite(media.duration)) {
-        media.currentTime = Math.min(resume.current,media.duration);
+      if (!onMedia && media && resume.current && media.currentTime === 0 && Number.isFinite(media.duration)) {
+        media.currentTime = resume.current >= media.duration - .25 ? 0 : Math.min(resume.current,media.duration);
       }
+      if (media && autoResume && active && !document.hidden) void media.play().catch(() => {});
     };
     if (media) {
       const failed = () => {
@@ -192,7 +231,7 @@ export function OfflineMedia({ url, audio, position, onProgress, onFailure, acti
 
   return (
     <>
-      <MediaSurface key={url} audio={audio}>
+      <MediaSurface key={url} audio={audio} active={active}>
         {audio ? (
           <audio
             ref={setMedia}
@@ -216,9 +255,19 @@ export function OfflineMedia({ url, audio, position, onProgress, onFailure, acti
   );
 }
 
-function OfflinePlayback({ content,position,onProgress,onFailure,active }: { content: OfflineContent } & MediaSave) {
+function OfflinePlayback({ content,video,onMedia,position,onProgress,onFailure,active,autoResume }: { content: OfflineContent } & MediaSave) {
   const [volume, setVolume] = useState(0);
   const volumes = content.volumes ?? [];
+  const positions = useRef(new Map<number,number>());
+  const {incognito} = sharedStateStore.getSnapshot();
+  useEffect(()=>{
+    const reset = () => positions.current.clear();
+    window.addEventListener('hp:session-rotated',reset);
+    return ()=>window.removeEventListener('hp:session-rotated',reset);
+  },[]);
+  if (incognito) positions.current.clear();
+  const part = volumes[volume]?.volume;
+  const separate = volumes.length > 1 && part !== undefined;
   const url = volumes[volume]?.url ?? content.mediaUrl;
   return (
     <>
@@ -234,53 +283,67 @@ function OfflinePlayback({ content,position,onProgress,onFailure,active }: { con
           </select>
         </label>
       ) : null}
-      {url ? <OfflineMedia key={url} onFailure={onFailure} active={active} url={url} audio={content.mediaKind === 'voice'}
-        position={volumes.length > 1 ? undefined : position} onProgress={volumes.length > 1 ? undefined : onProgress} /> : null}
+      {url ? <OfflineMedia key={url} autoResume={autoResume} onFailure={onFailure} active={active} url={url} onMedia={separate ? undefined : onMedia} audio={content.mediaKind === 'voice' && !video}
+        position={separate ? positions.current.get(part) : position}
+        onProgress={separate ? ({position})=>{
+          if (!sharedStateStore.getSnapshot().incognito) positions.current.set(part,position);
+        } : onProgress} /> : null}
     </>
   );
 }
 
-export function OfflinePage({ taskId }: { taskId: string }) {
+function OfflineHeading() {
+  const chrome = useReadingChrome();
+  return chrome.mobile && (!chrome.open || chrome.settings)
+    ? <h1 className="sr-only">{t('离线阅读与播放')}</h1>
+    : null;
+}
+
+export function OfflineDocument({ taskId, render }: { taskId: string; render: (content: OfflineContent) => React.ReactNode }) {
   const allowIncomplete = new URLSearchParams(window.location.search).get('incomplete') === '1';
   const state = useResource<OfflineContent>(
     '/offline/' + encodeURIComponent(taskId) + (allowIncomplete ? '?allowIncomplete=true' : ''),
   );
+  const data = state.data;
+  const full = data && !data.incomplete && !data.previewOnly && !data.volumes?.length &&
+    (data.mediaUrl || data.paragraphs?.length || data.blocks?.length || data.pages.length);
+  const images = Boolean(!state.error && !full && data?.pages.length);
   return (
     <section className="offline-content" aria-label={t('离线内容')}>
-      <header className="page-header">
-        <div>
-          <h1>{t('离线阅读与播放')}</h1>
-          <p>{state.data?.incomplete ? t('正在边下边读，新页面下载完成后可点击刷新加载。') : t('使用本机已完成的下载文件。')}</p>
-        </div>
-        <div className="action-row" style={{ margin: 0 }}>
-          {state.data?.incomplete ? (
-            <button type="button" className="chip" onClick={state.reload}>
-              {t('刷新已下载页')}
-            </button>
-          ) : null}
-          <a className="secondary-link navigation-link" href="/downloads">
-            {t('下载')}
-          </a>
-        </div>
-      </header>
-      {state.error ? (
-        <>
-          <Notice error={state.error} />
-          <button className="chip" onClick={state.reload}>
-            {t('重试本地内容')}
-          </button>
-        </>
-      ) : !state.data ? (
-        <p role="status">{t('正在读取本地文件…')}</p>
-      ) : (
-        <OfflineReader key={taskId} content={state.data} />
-      )}
+      <ReadingChrome key={taskId} active={images}>
+        <OfflineHeading />
+        <header className={images ? 'reader-top offline-heading' : 'page-header'}>
+          <div>
+            <h1>{t('离线阅读与播放')}</h1>
+            <p>{state.data?.incomplete ? t('正在边下边读，新页面下载完成后可点击刷新加载。') : t('使用本机已完成的下载文件。')}</p>
+          </div>
+          <div className="action-row" style={{ margin: 0 }}>
+            {state.data && !state.error && !state.data.incomplete && (
+              <a className="chip" download href={api.downloadExportUrl(taskId, 'raw')}>{t('保存文件')}</a>
+            )}
+            {state.data?.incomplete && (
+              <button type="button" className="chip" onClick={state.reload}>{t('刷新已下载页')}</button>
+            )}
+            <a className="secondary-link navigation-link" href="/downloads">{t('下载')}</a>
+          </div>
+        </header>
+        {state.error ? (
+          <>
+            <Notice error={state.error} />
+            <button className="chip" onClick={state.reload}>{t('重试本地内容')}</button>
+          </>
+        ) : !state.data ? (
+          <p role="status">{t('正在读取本地文件…')}</p>
+        ) : (
+          full ? render(state.data) : <OfflineReader content={state.data} />
+        )}
+      </ReadingChrome>
     </section>
   );
 }
 
-export function OfflineReader({content, onFailure, active = true, requestedPage = 0}: {
-  content: OfflineContent; onFailure?: () => void; active?: boolean; requestedPage?: number;
+export function OfflineReader({content, video, onMedia, onFailure, active = true, requestedPage = 0, autoResume}: {
+  video?: boolean; onMedia?: MediaSave["onMedia"]; autoResume?: boolean; content: OfflineContent; onFailure?: () => void; active?: boolean; requestedPage?: number;
 }) {
   const prefs = usePreferences();
   const privateMode = prefs.ready ? prefs.settings.incognito === true : undefined;
@@ -292,20 +355,22 @@ export function OfflineReader({content, onFailure, active = true, requestedPage 
     : content).current;
   const version = useRef(initial.version);
   const queue = useRef(Promise.resolve());
-  const lastPage = useRef(initial.pageProgress);
+  const lastPage = useRef(content.pageProgress);
+  const completed = useRef(false);
   const lastPosition = useRef(initial.videoPosition);
   const [error,setError] = useState('');
   const save = useCallback((progress:OfflineProgress, generation?: number) => {
     if (!version.current || sharedStateStore.getSnapshot().incognito) return;
     queue.current = queue.current.then(async () => {
       if ((generation !== undefined && generation !== privacyGeneration.current) || sharedStateStore.getSnapshot().incognito ||
-        (progress.page !== undefined && (privacy.current !== false || progress.page === lastPage.current))
+        (progress.page !== undefined && (privacy.current !== false || (progress.page === lastPage.current && (!progress.comicFinished || completed.current))))
         || (progress.position !== undefined && progress.position === lastPosition.current)) return;
       try {
         const saved = await api.saveHistory(initial.source,initial.workId,initial.chapterId,{...progress,version:version.current});
         if (saved.saved) {
           version.current = saved.version;
           if (progress.page !== undefined) lastPage.current = progress.page;
+          if (progress.comicFinished) completed.current = true;
           if (progress.position !== undefined) lastPosition.current = progress.position;
         }
         setError('');
@@ -320,6 +385,8 @@ export function OfflineReader({content, onFailure, active = true, requestedPage 
   },[initial]);
   const mediaProgress = useCallback(({position,duration}:ProgressState) => save({position,duration}),[save]);
   const decoded = useRef(new Map<number, {url: string; image: HTMLImageElement}>());
+  const selectedGeneration = useRef<number | undefined>(undefined);
+  const finishedPage = useRef<number | undefined>(undefined);
   const pendingPage = useRef<{page: LocalPage; generation: number} | null>(null);
   const selectedPage = useRef(initial.pages.find(page => page.index === initial.pageProgress) ?? initial.pages[0]);
   // This page is only a UI hint; it never enters the write queue without another user action.
@@ -344,6 +411,7 @@ export function OfflineReader({content, onFailure, active = true, requestedPage 
         privacy.current !== false || sharedStateStore.getSnapshot().incognito === true) return;
     needsChoice.current = null;
     setChoice(undefined);
+    selectedGeneration.current = privacyGeneration.current;
     pendingPage.current = {page, generation: privacyGeneration.current};
   };
   const invalidatePending = useCallback(() => {
@@ -364,8 +432,11 @@ export function OfflineReader({content, onFailure, active = true, requestedPage 
     const page = pending.page;
     if (!readyPage(page)) return;
     pendingPage.current = null;
-    save({page: page.index, pageCount: Math.max(page.index + 1, content.totalCount ?? content.pages.length)}, pending.generation);
-  }, [save, invalidatePending, readyPage, refreshChoice, content.totalCount, content.pages.length]);
+    const pageCount = Math.max(page.index + 1, content.totalCount ?? content.pages.length);
+    const comicFinished = finishedPage.current === page.index && page.index >= pageCount - 2 &&
+      content.pages.at(-1)?.index === pageCount - 1 && content.pages.length === pageCount;
+    save({page: page.index, pageCount, comicFinished}, pending.generation);
+  }, [save, invalidatePending, readyPage, refreshChoice, content.totalCount, content.pages]);
   const confirmCurrentPage = () => {
     const page = needsChoice.current;
     if (!page || privacy.current !== false || sharedStateStore.getSnapshot().incognito === true || !readyPage(page)) return;
@@ -396,8 +467,8 @@ export function OfflineReader({content, onFailure, active = true, requestedPage 
   }, [privateMode, saveDecodedPage]);
   // A fetched neighbour is not a read page. A page change may also precede its own decode.
   const imageState = (page: LocalPage, image: HTMLImageElement, ready: boolean) => {
-    if (!image.isConnected) return;
     if (ready) {
+      if (!image.isConnected) return;
       decoded.current.set(page.index, {url: page.url, image});
       saveDecodedPage();
     } else if (decoded.current.get(page.index)?.image === image) {
@@ -430,7 +501,7 @@ export function OfflineReader({content, onFailure, active = true, requestedPage 
               )}
             </article>
           ) : null}
-          {content.mediaUrl ? <OfflinePlayback active={active} onFailure={onFailure} content={content} position={initial.videoPosition} onProgress={mediaProgress} /> : null}
+          {content.mediaUrl ? <OfflinePlayback video={video} onMedia={onMedia} autoResume={autoResume} active={active} onFailure={onFailure} content={content} position={initial.videoPosition} onProgress={mediaProgress} /> : null}
           {content.paragraphs ? (
             <article className="chapter-text" style={{ maxWidth: '70ch', marginInline: 'auto' }}>
               {content.paragraphs.map((paragraph, index) => (
@@ -441,21 +512,27 @@ export function OfflineReader({content, onFailure, active = true, requestedPage 
           {content.pages.length ? (
             <div className="reader-canvas offline-image-reader">
               <ImageReaderLayout
-                key={JSON.stringify([content.source,content.workId])} source={content.source} workId={content.workId}
+                key={JSON.stringify([content.source,content.workId,content.chapterId])} source={content.source} workId={content.workId}
                 count={content.pages.length} initialPage={firstPage}
                 pageTransform={index => content.pages[index]?.transform}
                 pageNumber={index => content.pages[index]!.index}
-                onPageChange={index => {
+                onPageChange={(index, finished) => {
                   const page = content.pages[index]!;
+                  finishedPage.current = finished ? page.index : undefined;
+                  if (finished && (selectedGeneration.current !== privacyGeneration.current || selectedPage.current !== page)) return;
                   selectedPage.current = page;
                   const privateNow = privacy.current === true || sharedStateStore.getSnapshot().incognito === true;
                   needsChoice.current = !privateNow && privacy.current === undefined ? page : null;
+                  selectedGeneration.current = !privateNow && privacy.current === false ? privacyGeneration.current : undefined;
                   pendingPage.current = !privateNow && privacy.current === false
                     ? {page, generation: privacyGeneration.current} : null;
                   saveDecodedPage();
                 }}
-                renderPage={(index, _active, cropMargins) => (
-                  <LocalImage onFailure={onFailure} key={content.pages[index]!.url + String(cropMargins)} page={content.pages[index]!} cropMargins={cropMargins} onImageState={imageState} onUserRetry={userRetry} />
+                renderPage={(index, visible, cropMargins, report) => (
+                  <LocalImage active={visible} onFailure={onFailure} key={content.pages[index]!.url + String(cropMargins)} page={content.pages[index]!} cropMargins={cropMargins} onImageState={(page, image, ready, aspect) => {
+                    imageState(page, image, ready);
+                    report(index, aspect);
+                  }} onUserRetry={userRetry} />
                 )}
               />
             </div>
@@ -472,32 +549,62 @@ export function OfflineReader({content, onFailure, active = true, requestedPage 
   </>;
 }
 
-export function LibraryManagement() {
+export function LibraryManagement({ history }: { history?: HistoryEntry[] }) {
   const categories = useContext(CategoryCatalog);
-  const history = useResource<{ items: HistoryEntry[] }>('/history?limit=200');
   const [name, setName] = useState('');
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [busy, setBusy] = useState(false);
-  const [selected, setSelected] = useState<string[]>([]);
+  const [checked, setSelected] = useState<string[]>([]);
+  const recent = history?.slice(0, 200) ?? [];
+  const visible = new Set(recent.map(historyScopeKey));
+  const selected = checked.filter(id => visible.has(id));
+  const selectedEntries = recent.filter(item => selected.includes(historyScopeKey(item)));
+  const selection = JSON.stringify(selectedEntries.map(item => [historyScopeKey(item), item.updatedAt]));
+  const current = useRef('');
+  useLayoutEffect(() => {
+    current.current = selection;
+    return () => { current.current = ''; };
+  }, [selection]);
+  useEffect(() => {
+    if (checked.length !== selected.length) setSelected(selected);
+  }, [history, checked]);
   const [drafts, setDrafts] = useState<Record<string, string>>({});
 
-  const run = async (action: () => Promise<unknown>) => {
+  const [historyFeedback, setHistoryFeedback] = useState(false);
+  const errorNotice = useRef<HTMLParagraphElement>(null);
+  useLayoutEffect(() => {
+    if (!error || busy) return;
+    // Firefox releases the disabled submit button after the layout effect.
+    const frame = requestAnimationFrame(() => {
+      if (document.activeElement === document.body || document.activeElement?.matches(':disabled')) {
+        errorNotice.current?.focus();
+      }
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [error, busy]);
+
+  const run = async (action: () => Promise<unknown>, removingHistory = false) => {
+    setHistoryFeedback(removingHistory);
     setBusy(true);
     setError('');
     setNotice('');
     try {
       await action();
 
-      history.reload();
       setNotice(t('已保存。'));
     } catch (reason) {
-      setError(message(reason));
+      const conflict = removingHistory ? historyConflictMessage(reason) : undefined;
+      if (conflict) setSelected([]);
+      setError(conflict ?? message(reason));
     } finally {
       setBusy(false);
     }
   };
 
+  const feedback = error
+    ? <p ref={errorNotice} tabIndex={-1} role="alert">{error}</p>
+    : <Notice notice={notice} />;
   return (
     <section id="library-management" tabIndex={-1} className="section-block" aria-label={t('分类与历史管理')}>
       <h2>{t('分类管理')}</h2>
@@ -519,7 +626,8 @@ export function LibraryManagement() {
           {t('创建分类')}
         </button>
       </form>
-      <Notice error={error || (categories.error ? message(categories.error) : '') || history.error} notice={notice} />
+      {categories.error ? <Notice error={message(categories.error)} /> : null}
+      {!historyFeedback && feedback}
       <ul className="chapter-list">
         {categories.items.map((category, index) => (
           <li key={category.id} style={{ padding: 16 }}>
@@ -597,8 +705,9 @@ export function LibraryManagement() {
 
       <h2>{t('历史管理')}</h2>
       <p>{t('删除访问记录不会删除收藏或下载文件。')}</p>
+      {historyFeedback && feedback}
       <ul className="chapter-list">
-        {history.data?.items.map((item) => {
+        {recent.map((item) => {
           const id = historyScopeKey(item);
           return (
             <li key={id} style={{ padding: 12 }}>
@@ -623,16 +732,20 @@ export function LibraryManagement() {
           disabled={busy || !selected.length}
           onClick={async () => {
             const ok = await confirmAction({
-              title: t('删除所选访问记录？收藏、已读状态和下载文件都会保留。'),
+              title: t('删除选中的历史记录？'),
+              description: <HistoryRemovalDetails entries={selectedEntries} />,
               confirmLabel: t('删除'),
               danger: true,
             });
             if (ok) {
               void run(async () => {
-                await api.deleteHistoryEntries(selected);
-                changed();
+                if (selection !== current.current) {
+                  setSelected([]);
+                  throw new Error(t('历史记录已变化，本次未删除。请核对后重试。'));
+                }
+                await api.deleteHistoryEntries(selectedEntries);
                 setSelected([]);
-              });
+              }, true);
             }
           }}
         >
@@ -641,14 +754,19 @@ export function LibraryManagement() {
         </button>
         <button
           className="chip danger-action"
-          disabled={busy}
+          disabled={busy || !history?.length || !!selected.length}
           onClick={async () => {
+            if (!history?.length || selected.length) return;
             const ok = await confirmAction({
               title: t('清空全部访问历史？此操作不删除收藏或下载。'),
+              description: t('将清空 {count} 条访问历史，不受文字搜索或未读筛选限制。', { count: history.length }),
               confirmLabel: t('清空历史'),
               danger: true,
             });
-            if (ok) void run(() => write('/history', 'DELETE', { all: true }));
+            if (ok) void run(async () => {
+              await api.clearHistoryScope(history);
+              setSelected([]);
+            }, true);
           }}
         >
           {t('清空历史')}
@@ -688,7 +806,7 @@ export function SubscriptionEventDestination({ id, navigate }: { id: string; nav
   }, [id, item, navigate]);
   if (state.error || (state.data && !item)) return <section>
     <Notice error={state.error || t('内容不存在或已被删除')} />
-    {state.error && <button type="button" onClick={state.reload}>{t('重试')}</button>}
+    {state.error && <button type="button" className="chip" onClick={state.reload}>{t('重试')}</button>}
     <a href="/subscriptions?view=updates">{t('订阅更新')}</a>
   </section>;
   return <p role="status">{t('正在读取更新…')}</p>;
@@ -803,7 +921,7 @@ export function SubscriptionUpdates({ navigate }: { navigate: (url: string) => v
 }
 
 /** Zero-Base64 Server-Side Lossless Streaming Export (CBZ with ComicInfo.xml, lossless PDF, or raw media). */
-export function DownloadExtras({ task }: { task: DownloadTask }) {
+export function DownloadExtras({ task, configurePdf }: { task: DownloadTask; configurePdf?: () => void }) {
   const [sharing, setSharing] = useState(false);
   const rawUrl = api.downloadExportUrl(task.taskId, 'raw');
   const loadVideo = useCallback(async (signal: AbortSignal) => {
@@ -818,15 +936,16 @@ export function DownloadExtras({ task }: { task: DownloadTask }) {
   if (task.status !== 'completed') return null;
   return (
     <div className="action-row" style={{ marginTop: 8 }}>
-      <a className="chip navigation-link" href={'/offline/' + encodeURIComponent(task.taskId)}>
-        {t('离线打开')}
-      </a>
       {task.mediaKind === 'comic' ? (
         <>
           <a className="chip" download href={api.downloadExportUrl(task.taskId, 'cbz')}>
             {t('导出CBZ')}
           </a>
-          <a className="chip" download href={api.downloadExportUrl(task.taskId, 'pdf')}>
+          <a className="chip" download href={api.downloadExportUrl(task.taskId, 'pdf')} onClick={event => {
+            if (!configurePdf || event.button || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+            event.preventDefault();
+            configurePdf();
+          }}>
             {t('导出PDF')}
           </a>
         </>
@@ -855,9 +974,10 @@ export function ImportComic() {
     setNotice(t('正在检查漫画文件…'));
     try {
       if (file.size > 256 * 1024 * 1024) throw Error(t('CBZ文件不能超过256MiB。'));
-      await api.importCbzFile(file);
+      const { comicInfoUsed } = await api.importCbzFile(file);
       changed();
-      setNotice(t('漫画已导入（已解析 ComicInfo.xml 元数据），可从下载列表离线打开。'));
+      setNotice(comicInfoUsed ? t('漫画已导入（已解析 ComicInfo.xml 元数据），可从下载列表离线打开。')
+        : t('漫画已导入，可从下载列表离线打开。'));
     } catch (reason) {
       setError(message(reason));
       setNotice('');

@@ -41,9 +41,16 @@ impl Partition {
     }
 }
 
+fn is_ephemeral_cf_bot_cookie(name: &str) -> bool {
+    name.eq_ignore_ascii_case("__cf_bm") || name.eq_ignore_ascii_case("_cfuvid")
+}
+
 fn seed_entries(store: &CookieStore, domains: &[String]) -> Vec<(String, String)> {
     let mut rows = Vec::new();
     for c in store.iter_unexpired() {
+        if is_ephemeral_cf_bot_cookie(c.name()) {
+            continue;
+        }
         let host = match &c.domain {
             cookie_store::CookieDomain::HostOnly(h) | cookie_store::CookieDomain::Suffix(h) => h,
             _ => continue,
@@ -150,8 +157,18 @@ impl SiteWindow {
         }
         Ok(seed_entries(&snapshot, &self.domains))
     }
+    pub fn login_cookies(
+        &self,
+        url: &Url,
+    ) -> Result<std::collections::BTreeMap<String, String>, Error> {
+        if !self.login || !self.allowed(url) {
+            return Err(Error::Blocked);
+        }
+        self.session.cookies(url, &self.domains)
+    }
+
     pub fn finish_login(&self, url: &Url, cookies: &[String]) -> Result<(), Error> {
-        self.finish(url, cookies, None)
+        self.finish(url, cookies, None, &[])
     }
 
     pub fn finish_verification(
@@ -160,6 +177,16 @@ impl SiteWindow {
         cookies: &[String],
         user_agent: &str,
     ) -> Result<(), Error> {
+        self.finish_checked_verification(url, cookies, user_agent, &[])
+    }
+
+    pub fn finish_checked_verification(
+        &self,
+        url: &Url,
+        cookies: &[String],
+        user_agent: &str,
+        required: &[String],
+    ) -> Result<(), Error> {
         if user_agent.is_empty()
             || user_agent.len() > 1024
             || !user_agent.bytes().all(|b| (32..127).contains(&b))
@@ -167,7 +194,44 @@ impl SiteWindow {
             return Err(Error::Blocked);
         }
         let ua = http::HeaderValue::from_str(user_agent).map_err(|_| Error::Blocked)?;
-        self.finish(url, cookies, Some(ua))
+        self.finish(url, cookies, Some(ua), required)
+    }
+
+    pub fn verification_cookies_ready(
+        &self,
+        url: &Url,
+        cookies: &[String],
+        required: &[String],
+    ) -> bool {
+        self.verification_snapshot(url, cookies, required)
+            .is_ok_and(|snapshot| snapshot.is_some())
+    }
+
+    fn verification_snapshot(
+        &self,
+        url: &Url,
+        cookies: &[String],
+        required: &[String],
+    ) -> Result<Option<CookieStore>, Error> {
+        if !self.login || !self.allowed(url) || !self.active() || cookies.len() > 1024 {
+            return Err(Error::Blocked);
+        }
+        let mut incoming = CookieStore::default();
+        for line in cookies {
+            let raw = parse_webview_cookie(url, &self.domains, line.as_str())?;
+            incoming.insert_raw(&raw, url).map_err(|_| Error::Blocked)?;
+        }
+        if !required.is_empty() {
+            let active = incoming.matches(url);
+            if required.iter().any(|name| {
+                !active
+                    .iter()
+                    .any(|cookie| cookie.name() == name && !cookie.value().is_empty())
+            }) {
+                return Ok(None);
+            }
+        }
+        Ok(Some(incoming))
     }
 
     fn finish(
@@ -175,6 +239,7 @@ impl SiteWindow {
         url: &Url,
         cookies: &[String],
         agent: Option<http::HeaderValue>,
+        required: &[String],
     ) -> Result<(), Error> {
         if !self.login || !self.allowed(url) || cookies.len() > 1024 {
             return Err(Error::Blocked);
@@ -184,11 +249,9 @@ impl SiteWindow {
         if !self.active() {
             return Err(Error::Cancelled);
         }
-        let mut incoming = CookieStore::default();
-        for line in cookies {
-            let raw = parse_webview_cookie(url, &self.domains, line.as_str())?;
-            incoming.insert_raw(&raw, url).map_err(|_| Error::Blocked)?;
-        }
+        let incoming = self
+            .verification_snapshot(url, cookies, required)?
+            .ok_or(Error::Blocked)?;
         let mut next = state.jar.clone();
         let mut seen = snapshot.clone();
         // 当前地址可见的旧条目才可删除；另一网络请求已改动的条目不能被旧窗口覆盖。
@@ -245,6 +308,16 @@ impl Session {
             .map(str::to_owned)
     }
 
+    /// 站点显式设置优先。验证得到的 UA 与 Cookie 一样，仅在当前会话与原 origin 内复用。
+    pub fn browser_user_agent(&self, url: &Url) -> Result<Option<String>, Error> {
+        if self.user_agent.is_some() || !self.purpose.credentials() {
+            return Ok(self.user_agent_string());
+        }
+        Ok(self
+            .verified_agent(url)?
+            .and_then(|value| value.to_str().ok().map(str::to_owned)))
+    }
+
     pub fn browser_seed(&self, domains: &[String]) -> Result<Vec<(String, String)>, Error> {
         if !self.purpose.credentials() {
             return Ok(Vec::new());
@@ -276,10 +349,30 @@ impl Session {
         let mut state = self.lock()?;
         let mut next = state.jar.clone();
         let mut changed = false;
+        let stale_ephemeral: Vec<(String, String, String)> = next
+            .iter_any()
+            .filter(|c| is_ephemeral_cf_bot_cookie(c.name()))
+            .filter_map(|c| {
+                let host = match &c.domain {
+                    cookie_store::CookieDomain::HostOnly(h)
+                    | cookie_store::CookieDomain::Suffix(h) => h.clone(),
+                    _ => return None,
+                };
+                Some((host, c.path.as_ref().to_owned(), c.name().to_owned()))
+            })
+            .collect();
+        for (host, path, name) in stale_ephemeral {
+            if next.remove(&host, &path, &name).is_some() {
+                changed = true;
+            }
+        }
         for line in cookies {
             let Ok(raw) = parse_webview_cookie(url, domains, line) else {
                 continue;
             };
+            if is_ephemeral_cf_bot_cookie(raw.name()) {
+                continue;
+            }
             let owned = cookie::Cookie::parse(raw.to_string()).map_err(|_| Error::Blocked)?;
             let same = state.jar.matches(url).into_iter().any(|existing| {
                 existing.name() == owned.name() && existing.value() == owned.value()
@@ -348,8 +441,8 @@ impl Session {
             .get(..7)
             .filter(|p| p.eq_ignore_ascii_case("cookie:"))
             .map_or(text, |_| &text[7..]);
-        for pair in text.split(';') {
-            let (name, value) = pair.trim().split_once('=').ok_or(Error::Blocked)?;
+        for pair in text.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+            let (name, value) = pair.split_once('=').ok_or(Error::Blocked)?;
             if http::HeaderName::from_bytes(name.as_bytes()).is_err()
                 || !names.insert(name)
                 || names.len() > 128
@@ -365,6 +458,9 @@ impl Session {
                 .build();
             next.insert_raw(&cookie, url).map_err(|_| Error::Blocked)?;
         }
+        if names.is_empty() {
+            return Err(Error::Blocked);
+        }
         state.commit(next)
     }
 
@@ -378,7 +474,6 @@ impl Session {
         version: &serde_json::Value,
         settings: &serde_json::Value,
         account: &serde_json::Value,
-        proxy: &str,
     ) -> Result<String, Error> {
         use sha2::{Digest, Sha256};
         if !self.purpose.credentials() {
@@ -407,7 +502,8 @@ impl Session {
                 cookie.value(),
             );
         }
-        let serialized = serde_json::to_vec(&(version, settings, account, auth, proxy))
+        // Keep the former empty proxy slot for existing subscription fingerprints.
+        let serialized = serde_json::to_vec(&(version, settings, account, auth, ""))
             .map_err(|_| Error::Storage)?;
         Ok(format!("{:x}", Sha256::digest(serialized)))
     }
@@ -647,5 +743,58 @@ impl Sessions {
         };
         entries.insert(key, session.clone());
         Ok(session)
+    }
+}
+
+#[cfg(test)]
+mod ephemeral_cf_cookie_tests {
+    use super::*;
+
+    #[test]
+    fn browser_verification_sync_and_seed_exclude_ephemeral_cf_bot_cookies() {
+        let dir = tempfile::tempdir().unwrap();
+        let sessions = Sessions::new(dir.path());
+        let session = sessions.partition("fanbox", Purpose::Source).unwrap();
+        let home = Url::parse("https://www.fanbox.cc/").unwrap();
+        let domains = vec!["fanbox.cc".to_owned()];
+
+        // Even if an older version persisted __cf_bm via native cookie header import,
+        // browser_seed must not re-inject it and sync_browser_verification must scrub it.
+        session
+            .import_cookie_header(&home, &domains, "FANBOXSESSID=6874116_ok; __cf_bm=old_bad")
+            .unwrap();
+        let seeded_before = session.browser_seed(&domains).unwrap();
+        assert!(seeded_before
+            .iter()
+            .any(|(_, h)| h.starts_with("FANBOXSESSID=6874116_ok")));
+        assert!(seeded_before
+            .iter()
+            .all(|(_, h)| !h.contains("__cf_bm") && !h.contains("_cfuvid")));
+
+        session
+            .sync_browser_verification(
+                &home,
+                &domains,
+                &[
+                    "__cf_bm=new_ephemeral; Domain=fanbox.cc; Path=/; Secure; HttpOnly".to_owned(),
+                    "_cfuvid=temp_id; Domain=fanbox.cc; Path=/; Secure; HttpOnly".to_owned(),
+                    "cf_clearance=verified_token; Domain=fanbox.cc; Path=/; Secure; HttpOnly"
+                        .to_owned(),
+                ],
+                "CleanUA",
+            )
+            .unwrap();
+
+        let jar_cookies = session.cookies(&home, &domains).unwrap();
+        assert_eq!(
+            jar_cookies.get("FANBOXSESSID").map(String::as_str),
+            Some("6874116_ok")
+        );
+        assert_eq!(
+            jar_cookies.get("cf_clearance").map(String::as_str),
+            Some("verified_token")
+        );
+        assert!(!jar_cookies.contains_key("__cf_bm"));
+        assert!(!jar_cookies.contains_key("_cfuvid"));
     }
 }

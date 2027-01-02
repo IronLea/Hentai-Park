@@ -2,6 +2,9 @@ package com.hentaipark.hentai_park
 
 import android.os.SystemClock
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.interaction.DragInteraction
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -9,7 +12,11 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.dp
@@ -28,7 +35,16 @@ private fun op(action:String,vararg fields:Pair<String,Any>)=JSONObject().put("a
 }.toString()
 
 @Composable
-internal fun TavernConversation(store:ProgressStore,prefs:ReaderPreferences,id:String,initial:TavernChat?,leave:()->Unit) {
+internal fun TavernConversation(
+    store: ProgressStore,
+    prefs: ReaderPreferences,
+    id: String,
+    initial: TavernChat?,
+    open: (String) -> Unit,
+    embedded: Boolean = false,
+    leave: () -> Unit,
+) {
+    UseReaderToolbar()
     var chat by remember {mutableStateOf(initial)}
     var retry by remember {mutableIntStateOf(0)}
     var failed by remember {mutableStateOf(false)}
@@ -40,13 +56,48 @@ internal fun TavernConversation(store:ProgressStore,prefs:ReaderPreferences,id:S
     }
     BackHandler {leave()}
     val handle=chat
-    if(handle==null){if(failed)Failure("加载失败",prefs::tr){retry++} else CircularProgressIndicator();return}
-    ChatPane(store,prefs,handle,leave)
+    if (handle == null) {
+        TavernPaneExit { proceed -> proceed() }
+        if (failed) Failure("加载失败", prefs::tr) { retry++ } else PageLoading()
+        return
+    }
+    ChatPane(store, prefs, handle, open, leave, embedded)
 }
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun ChatPane(store:ProgressStore,prefs:ReaderPreferences,chat:TavernChat,leave:()->Unit) {
+private fun ChatMessage(name: String, text: String, user: Boolean, portrait: ImageBitmap?) {
+    val colors = MaterialTheme.colorScheme
+    val avatar: @Composable () -> Unit = {
+        Surface(Modifier.size(36.dp).clearAndSetSemantics {}, shape = CircleShape,
+            color = if (user) colors.primaryContainer else colors.secondaryContainer) {
+            if (portrait != null) Image(portrait, null, contentScale = ContentScale.Crop)
+            else Box(contentAlignment = Alignment.Center) {
+                Text(name.substring(0, name.offsetByCodePoints(0, 1)), style = MaterialTheme.typography.titleSmall)
+            }
+        }
+    }
+    Row(Modifier.fillMaxWidth().padding(top = ParkGap.s), horizontalArrangement = Arrangement.spacedBy(ParkGap.s)) {
+        if (!user) avatar()
+        Column(Modifier.weight(1f), horizontalAlignment = if (user) Alignment.End else Alignment.Start) {
+            Text(name, style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant)
+            Surface(shape = MaterialTheme.shapes.medium, color = if (user) colors.primaryContainer else colors.surfaceContainer) {
+                Text(text, Modifier.padding(ParkGap.s), style = MaterialTheme.typography.bodyLarge)
+            }
+        }
+        if (user) avatar()
+    }
+}
+
+@Composable
+private fun ChatPane(
+    store: ProgressStore,
+    prefs: ReaderPreferences,
+    chat: TavernChat,
+    open: (String) -> Unit,
+    leave: () -> Unit,
+    embedded: Boolean = false,
+) {
     val context=LocalContext.current
     val scope=rememberCoroutineScope()
     var doc by remember {mutableStateOf(JSONObject(chat.document()))}
@@ -63,6 +114,34 @@ private fun ChatPane(store:ProgressStore,prefs:ReaderPreferences,chat:TavernChat
     var fault by remember {mutableStateOf("")}
     val list=rememberLazyListState()
     val messages=doc.getJSONArray("messages")
+    var followReply by remember { mutableStateOf(false) }
+    val endIndex = messages.length() + if (draft.isEmpty()) 0 else 1
+    LaunchedEffect(list) {
+        list.interactionSource.interactions.collect {
+            if (it is DragInteraction.Start) followReply = false
+        }
+    }
+    LaunchedEffect(followReply, endIndex, draft.length, job != null) {
+        if (followReply) {
+            list.scrollToItem(endIndex)
+            if (job == null) followReply = false
+        }
+    }
+    val card = doc.optJSONObject("card")
+    val character = (card?.optJSONObject("data") ?: card)?.optString("name").orEmpty()
+    val uid = doc.optString("resourceUid")
+    val portrait by produceState<ImageBitmap?>(null, store, uid) {
+        value = try {
+            withContext(Dispatchers.IO) {
+                store.tavernEditor(uid, "character", true).portrait?.let { decodeTavernPortrait(it, 160) }
+            }
+        } catch (_: StorageException) { null }
+    }
+    @Composable fun message(m: JSONObject, text: String) {
+        val role = m.optString("role", "assistant")
+        val name = m.optString("name").ifBlank { role.ifBlank { "?" } }
+        ChatMessage(name, text, role == "user", portrait.takeIf { role == "assistant" && name == character })
+    }
     val busy=job!=null || committing || pendingFinish!=null
     var branch by remember(chat) { mutableStateOf<TavernChat?>(null) }
     val changes=remember(chat) { Mutex() }
@@ -76,7 +155,7 @@ private fun ChatPane(store:ProgressStore,prefs:ReaderPreferences,chat:TavernChat
     }}
     val child=branch
     if (child!=null) {
-        key(child) { ChatPane(store,prefs,child) { branch=null } }
+        key(child) { ChatPane(store, prefs, child, open, { branch = null }, embedded) }
         return
     }
     val lifecycle=LocalLifecycleOwner.current.lifecycle
@@ -132,16 +211,41 @@ private fun ChatPane(store:ProgressStore,prefs:ReaderPreferences,chat:TavernChat
             true
         } catch(_:StorageException) { fault="回复暂存于当前页面，保存失败，请重试";false }
     }
-    fun back() {scope.launch {
-        job?.cancelAndJoin()
-        if(!committing && saveReply() && writer.flush()) leave()
-    }}
+    var confirmLeave by remember { mutableStateOf<(() -> Unit)?>(null) }
+    var leaving by remember { mutableStateOf(false) }
+    fun finishExit(proceed: () -> Unit) {
+        if (leaving || committing) return
+        leaving = true
+        scope.launch {
+            try {
+                job?.cancelAndJoin()
+                if (saveReply() && writer.flush()) proceed()
+            } finally { leaving = false }
+        }
+    }
+    fun requestExit(proceed: () -> Unit) {
+        if (prefs.incognito && (input.isNotEmpty() || job != null || pendingFinish != null)) {
+            confirmLeave = proceed
+        } else finishExit(proceed)
+    }
+    confirmLeave?.let { proceed ->
+        AlertDialog(
+            onDismissRequest = { confirmLeave = null },
+            title = { Text(prefs.tr("放弃未保存的更改？")) },
+            text = { Text(prefs.tr("无痕模式下此会话不会保存。")) },
+            dismissButton = { TextButton(onClick = { confirmLeave = null }) { Text(prefs.tr("继续编辑")) } },
+            confirmButton = { TextButton(onClick = { confirmLeave = null; finishExit(proceed) }) {
+                Text(prefs.tr("放弃更改"), color = MaterialTheme.colorScheme.error)
+            } },
+        )
+    }
+    fun back() = requestExit(leave)
     fun generate(mode:String) {
         if(job!=null || pendingFinish!=null)return
         job=scope.launch {
             var begun=false
             var status="complete"
-            val follow=!list.canScrollForward || mode=="reply"
+            followReply = !list.canScrollForward || mode == "reply"
             try {
                 if(!writer.flush()) return@launch
                 val cfg=TavernService.config(context)
@@ -159,15 +263,22 @@ private fun ChatPane(store:ProgressStore,prefs:ReaderPreferences,chat:TavernChat
                 }
                 plan=info
                 var last=0L
-                if(follow && messages.length()>0) list.scrollToItem(messages.length()-1)
                 TavernService.generate(context,prefs,info.getJSONArray("messages")){part->
                     draft+=part
                     val now=SystemClock.elapsedRealtime()
                     if(now-last>=2000) {change(op("checkpoint","text" to draft));last=now}
                 }
-            } catch(e:CancellationException){status="cancelled";throw e}
-              catch(_:Exception){status="error";fault="生成失败，请检查模型连接后重试"}
-            finally {
+            } catch (e: CancellationException) {
+                status = "cancelled"
+                throw e
+            } catch (_: Exception) {
+                // 取消原生请求时，网络层可能先于协程抛出自己的错误。
+                if (!isActive) status = "cancelled"
+                else {
+                    status = "error"
+                    fault = "生成失败，请检查模型连接后重试"
+                }
+            } finally {
                 withContext(NonCancellable){
                     if(begun)try {change(op("finish","text" to draft,"status" to status));draft=""}
                     catch(_:StorageException){pendingFinish=status;fault="回复暂存于当前页面，保存失败，请重试"}
@@ -189,78 +300,183 @@ private fun ChatPane(store:ProgressStore,prefs:ReaderPreferences,chat:TavernChat
         if(fault.isNotBlank()) Text(prefs.tr(fault))
         return
     }
+    TavernPaneExit(::requestExit)
     BackHandler {back()}
-    Column(Modifier.fillMaxSize().systemBarsPadding().imePadding().padding(horizontal=16.dp)) {
+    var history by remember { mutableStateOf<List<TavernEntry>?>(null) }
+    fun showHistory() {
+        scope.launch {
+            if (!writer.flush()) return@launch
+            try {
+                val resource = doc.getString("resourceUid")
+                history = withContext(Dispatchers.IO) { store.tavernSessionsFor(resource) }
+            } catch (_: StorageException) { fault = "加载失败" }
+        }
+    }
+    history?.let { rows ->
+        ConversationPicker(prefs, rows, dismiss = { history = null }, open = { selected ->
+            if (selected != doc.getString("id")) open(selected)
+        })
+    }
+    val saveStatus = prefs.tr(if (prefs.incognito) "无痕模式下此会话不会保存。" else "自动保存到会话历史")
+    if (dialog == "info") AlertDialog(onDismissRequest = { dialog = "" },
+        title = { Text(saveStatus) }, text = { Column(Modifier.verticalScroll(rememberScrollState())) {
+            TavernRecipientNotice(prefs, conversation = true)
+            if (fault.isNotBlank()) Text(prefs.tr(fault))
+        } }, confirmButton = { TextButton(onClick = { dialog = "" }) { Text(prefs.tr("返回")) } })
+    val scale = androidx.compose.ui.platform.LocalDensity.current.fontScale.coerceAtLeast(1f)
+    val outerModifier = if (embedded) Modifier.fillMaxSize().imePadding()
+        else Modifier.fillMaxSize().systemBarsPadding().imePadding()
+    Box(outerModifier, contentAlignment = Alignment.TopCenter) {
+    BoxWithConstraints(
+        Modifier
+            .then(if (embedded) Modifier.fillMaxSize() else Modifier.widthIn(max = 840.dp).fillMaxSize())
+            .padding(horizontal = ParkGap.page),
+    ) {
+        val compact = maxHeight < (345 * scale).dp
+        val lines = when {
+            maxHeight < (172 * scale).dp -> 1
+            compact -> 2
+            else -> 3
+        }
+        val assistantLast = messages.optJSONObject(messages.length() - 1)?.optString("role") == "assistant"
+        val detachedActions = compact || maxWidth < (350 * scale).dp
+        // An open menu may dismiss the IME. Keep its actions stable during that resize.
+        var menuWithActions by remember { mutableStateOf(false) }
+        var menuWithDelete by remember { mutableStateOf(false) }
+        val returnToEnd = !followReply && list.canScrollForward && endIndex > 0
+        Column(Modifier.fillMaxSize()) {
         TavernBar(prefs, doc.getString("title"), ::back) {
-            if (!prefs.incognito) IconButton(onClick = { dialog="delete" }, enabled = !busy) {
+            if (compact && returnToEnd) IconButton(onClick = { followReply = true }) {
+                Icon(painterResource(R.drawable.arrow_down), prefs.tr("回到底部"))
+            }
+            if (compact) IconButton(onClick = { dialog = "info" }) {
+                Icon(painterResource(R.drawable.settings_info), saveStatus)
+            }
+            if (!prefs.incognito && !compact) IconButton(onClick = { dialog="delete" }, enabled = !busy) {
                 Icon(painterResource(R.drawable.delete_action), prefs.tr("删除"))
             }
             Box {
-                IconButton(onClick = { menu=true }, enabled = !busy) {
+                IconButton(onClick = {
+                    menuWithActions = detachedActions
+                    menuWithDelete = compact
+                    menu = true
+                }, enabled = !busy) {
                     Icon(painterResource(R.drawable.more_action), prefs.tr("更多"))
                 }
-                DropdownMenu(menu,{menu=false}){
-                    DropdownMenuItem(text={Text(prefs.tr("导出会话"))},onClick={menu=false;export.launch("conversation.json")})
-                    for((id,label) in listOf("summary" to "生成会话摘要","rename" to "重命名","tags" to "标签","persona" to "用户人格","details" to "会话笔记","books" to "关联世界书","cast" to "选择发言角色","prompt" to "本轮提示词")){
-                        DropdownMenuItem(text={Text(prefs.tr(label))},onClick={menu=false;dialog=id},enabled=id!="prompt"||plan!=null)
+                ParkDropdownMenu(menu, { menu = false }) {
+                    var hasSection = false
+                    if (menuWithActions && assistantLast) {
+                        ParkMenuSection(prefs.tr("消息"), showDivider = hasSection)
+                        hasSection = true
+                        ParkMenuItem(prefs.tr("重新生成"), R.drawable.refresh_action, enabled = !busy) {
+                            menu = false; generate("regenerate")
+                        }
+                        ParkMenuItem(prefs.tr("续写"), R.drawable.play_action, enabled = !busy) {
+                            menu = false; generate("continuation")
+                        }
+                    }
+                    ParkMenuSection(prefs.tr("会话"), showDivider = hasSection)
+                    hasSection = true
+                    if (!prefs.incognito) ParkMenuItem(prefs.tr("会话历史"), R.drawable.restore_order, enabled = !busy) {
+                        menu = false; showHistory()
+                    }
+                    ParkMenuItem(prefs.tr("重命名"), R.drawable.edit_action) { menu = false; dialog = "rename" }
+                    ParkMenuItem(prefs.tr("生成会话摘要"), R.drawable.description_file) { menu = false; dialog = "summary" }
+                    ParkMenuItem(prefs.tr("导出会话"), R.drawable.save_action) { menu = false; export.launch("conversation.json") }
+
+                    ParkMenuSection(prefs.tr("设置"), showDivider = true)
+                    ParkMenuItem(prefs.tr("用户人格"), R.drawable.nav_account) { menu = false; dialog = "persona" }
+                    ParkMenuItem(prefs.tr("关联世界书"), R.drawable.auto_stories) { menu = false; dialog = "books" }
+                    ParkMenuItem(prefs.tr("选择发言角色"), R.drawable.account_selected) { menu = false; dialog = "cast" }
+                    ParkMenuItem(prefs.tr("会话笔记"), R.drawable.bookmark_outline) { menu = false; dialog = "details" }
+                    ParkMenuItem(prefs.tr("标签"), R.drawable.category_action) { menu = false; dialog = "tags" }
+                    ParkMenuItem(prefs.tr("本轮提示词"), R.drawable.settings_info, enabled = plan != null) { menu = false; dialog = "prompt" }
+
+                    if (menuWithDelete && !prefs.incognito) {
+                        ParkMenuSection(showDivider = true)
+                        ParkMenuItem(prefs.tr("删除"), R.drawable.delete_action, enabled = !busy, destructive = true) {
+                            menu = false; dialog = "delete"
+                        }
                     }
                 }
             }
         }
-        if(doc.has("parentId")) Text(prefs.tr("分支会话"), style = MaterialTheme.typography.labelLarge)
-        TavernRecipientNotice(prefs, conversation=true)
-        if (prefs.incognito) Text(prefs.tr("无痕模式下此会话不会保存。"))
-        HorizontalDivider(Modifier.padding(top = ParkGap.s), color = MaterialTheme.colorScheme.outlineVariant)
+        if (!compact) {
+            Text(listOfNotNull(prefs.tr("分支会话").takeIf { doc.has("parentId") }, saveStatus).joinToString(" · "),
+                style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+            TavernRecipientNotice(prefs, conversation = true)
+            HorizontalDivider(Modifier.padding(top = ParkGap.s), color = MaterialTheme.colorScheme.outlineVariant)
+        }
         LazyColumn(Modifier.weight(1f),state=list){
             items(messages.length()){i->
                 val m=messages.getJSONObject(i)
-                Text(m.optString("name"),style=MaterialTheme.typography.labelMedium,modifier=Modifier.padding(top=8.dp))
-                Text(m.optString("content"))
-                FlowRow {
+                message(m, m.optString("content"))
+                FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = if (m.optString("role") == "user") Arrangement.End else Arrangement.Start) {
                     var messageMenu by remember { mutableStateOf(false) }
                     Box {
-                        IconButton(enabled = !busy, onClick = { messageMenu = true }) {
-                            Icon(painterResource(R.drawable.more_action), prefs.tr("更多"))
-                        }
-                        DropdownMenu(messageMenu,{messageMenu=false}) {
-                            for ((action,label) in listOf("editMessage" to "编辑消息","deleteMessage" to "删除","rollback" to "回滚到此处")) {
-                                if (action!="rollback" || i<messages.length()-1) DropdownMenuItem(text={Text(prefs.tr(label))},onClick={
-                                    messageMenu=false;editingMessage=i to m;dialog=action;fault=""
-                                })
+                        ParkTool(prefs.tr("更多"), R.drawable.more_action, enabled = !busy) { messageMenu = true }
+                        ParkDropdownMenu(messageMenu, { messageMenu = false }) {
+                            ParkMenuItem(prefs.tr("编辑消息"), R.drawable.edit_action) {
+                                messageMenu = false; editingMessage = i to m; dialog = "editMessage"; fault = ""
+                            }
+                            if (i < messages.length() - 1) {
+                                ParkMenuItem(prefs.tr("回滚到此处"), R.drawable.restore_order) {
+                                    messageMenu = false; editingMessage = i to m; dialog = "rollback"; fault = ""
+                                }
+                            }
+                            ParkMenuSection(showDivider = true)
+                            ParkMenuItem(prefs.tr("删除"), R.drawable.delete_action, destructive = true) {
+                                messageMenu = false; editingMessage = i to m; dialog = "deleteMessage"; fault = ""
                             }
                         }
                     }
-                    TextButton(enabled=!busy,onClick={scope.launch {
-                        try {if(writer.flush()) branch=withContext(Dispatchers.IO){chat.branch(i.toUInt())}}
-                        catch(_:StorageException){fault="保存失败，请重试"}
-                    }}){Text(prefs.tr("分支会话"))}
-                    if((doc.optJSONObject("alternatives")?.optJSONArray(i.toString())?.length()?:0)>0)
-                        TextButton(enabled=!busy,onClick={scope.launch {
-                            try {change(op("alternative","index" to i))}catch(_:StorageException){fault="保存失败，请重试"}
-                        }}){Text(prefs.tr("切换候选回复"))}
+                    ParkTool(prefs.tr("分支会话"), R.drawable.copy_action, enabled = !busy) {
+                        scope.launch {
+                            try { if (writer.flush()) branch = withContext(Dispatchers.IO) { chat.branch(i.toUInt()) } }
+                            catch (_: StorageException) { fault = "保存失败，请重试" }
+                        }
+                    }
+                    if ((doc.optJSONObject("alternatives")?.optJSONArray(i.toString())?.length() ?: 0) > 0) {
+                        ParkTool(prefs.tr("切换候选回复"), R.drawable.swap_vertical, enabled = !busy) {
+                            scope.launch {
+                                try { change(op("alternative", "index" to i)) } catch (_: StorageException) { fault = "保存失败，请重试" }
+                            }
+                        }
+                    }
                 }
             }
+            if (draft.isNotEmpty()) item {
+                message(doc.optJSONObject("pendingReply") ?: JSONObject(), draft)
+            }
+            // 最后一条回复可能高于视口，定位到它之后才能看到末行。
+            item { Spacer(Modifier.height(1.dp)) }
         }
-        if (!busy && list.canScrollForward && messages.length()>0)
-            TextButton(onClick={scope.launch { list.animateScrollToItem(messages.length()-1) }}) { Text(prefs.tr("回到底部")) }
-        if(draft.isNotEmpty()) Text(draft,Modifier.heightIn(max=156.dp).verticalScroll(rememberScrollState()))
+        if (!compact && returnToEnd) {
+            TextButton(onClick = { followReply = true }) { Text(prefs.tr("回到底部")) }
+        }
         if(pendingFinish!=null) TextButton(enabled=!committing,onClick={scope.launch {
             committing=true
             try { saveReply() } finally { committing=false }
         }}) {Text(prefs.tr("重试"))}
         if(writer.failed) TextButton(onClick={scope.launch{writer.flush()}}){Text(prefs.tr("保存失败，请重试"))}
-        if(fault.isNotEmpty()) Text(prefs.tr(fault))
-        OutlinedTextField(input,{input=it;writer.change(it)},Modifier.fillMaxWidth(),enabled=!busy,label={Text(prefs.tr("输入消息"))})
-        Row {
-            if(job!=null) TextButton(onClick={job?.cancel()}){Text(prefs.tr("取消"))}
+        if (fault.isNotEmpty()) Text(prefs.tr(fault), maxLines = if (compact) 1 else Int.MAX_VALUE,
+            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis, color = MaterialTheme.colorScheme.error)
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(ParkGap.s)) {
+            OutlinedTextField(input, { input = it; writer.change(it) }, Modifier.weight(1f),
+                maxLines = lines, enabled = !busy, label = { Text(prefs.tr("输入消息")) })
+            if (job != null) TextButton(onClick = { job?.cancel() }) { Text(prefs.tr("取消")) }
             else if (!busy) {
-                TextButton(enabled=input.isNotBlank(),onClick={generate("reply")}){Text(prefs.tr("发送"))}
-                if(messages.optJSONObject(messages.length()-1)?.optString("role")=="assistant"){
-                    TextButton(onClick={generate("regenerate")}){Text(prefs.tr("重新生成"))}
-                    TextButton(onClick={generate("continuation")}){Text(prefs.tr("续写"))}
-                }
+                ParkButton(enabled = input.isNotBlank(), onClick = { generate("reply") }) { Text(prefs.tr("发送")) }
             }
         }
+        if (!busy && !detachedActions && assistantLast) {
+            Row {
+                TextButton(onClick = { generate("regenerate") }) { Text(prefs.tr("重新生成")) }
+                TextButton(onClick = { generate("continuation") }) { Text(prefs.tr("续写")) }
+            }
+        }
+        }
+    }
     }
     if(dialog=="delete") AlertDialog(onDismissRequest={dialog=""},title={Text(prefs.tr("删除会话？"))},text={Text(prefs.tr("会话中的消息将被删除。"))},
         dismissButton={TextButton(onClick={dialog=""}){Text(prefs.tr("取消"))}},

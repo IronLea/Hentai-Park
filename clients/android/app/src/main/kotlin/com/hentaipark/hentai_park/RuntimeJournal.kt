@@ -42,6 +42,8 @@ internal object RuntimeJournal {
 
     fun sourceFailure(event: Event, error: Exception) {
         val code = when (error) {
+            is uniffi.park_ffi.SourceFailure.AddressRejected -> Code.BLOCKED
+            is uniffi.park_ffi.SourceFailure.Proxy -> Code.NETWORK
             is uniffi.park_ffi.SourceFailure.FirewallBlocked, is uniffi.park_ffi.SourceFailure.AccessDenied -> Code.BLOCKED
             is kotlinx.coroutines.CancellationException, is uniffi.park_ffi.SourceFailure.Cancelled, is ManualReadDismissed -> return
             is uniffi.park_ffi.SourceFailure.Timeout, is uniffi.park_ffi.SourceFailure.ReceiveTimeout -> Code.TIMEOUT
@@ -144,23 +146,25 @@ internal object RuntimeJournal {
         }
     }
 
-    fun record(event: Event, code: Code? = null, reason: Reason? = null) {
+    private fun enqueue(write: () -> Unit) {
+        // 隔离浏览器进程不启动日志，也不能触碰主进程的日志轮转和偏好设置。
+        if (!::root.isInitialized) return
         worker.execute {
-            if (File(root, "park.db").isFile) runCatching {
+            runCatching {
+                if (!File(root, "park.db").isFile) return@runCatching
                 initialize()
-                if (!event.debug || current.active) append(event, code, reason = reason)
+                write()
             }
         }
     }
 
-    fun mediaDocument(success: Boolean, elapsedMs: Long, status: Int) {
-        worker.execute {
-            if (File(root, "park.db").isFile) runCatching {
-                initialize()
-                if (current.active) append(if (success) Event.MediaDocumentReady else Event.MediaDocumentFailure,
-                    if (success) null else Code.TIMEOUT, elapsedMs.coerceIn(0, 60_000), status.takeIf { it in 100..599 })
-            }
-        }
+    fun record(event: Event, code: Code? = null, reason: Reason? = null) = enqueue {
+        if (!event.debug || current.active) append(event, code, reason = reason)
+    }
+
+    fun mediaDocument(success: Boolean, elapsedMs: Long, status: Int) = enqueue {
+        if (current.active) append(if (success) Event.MediaDocumentReady else Event.MediaDocumentFailure,
+            if (success) null else Code.TIMEOUT, elapsedMs.coerceIn(0, 60_000), status.takeIf { it in 100..599 })
     }
 
     private fun append(event: Event, code: Code? = null, elapsedMs: Long? = null, status: Int? = null, reason: Reason? = null) {

@@ -14,9 +14,11 @@ mod host_video;
 #[cfg(target_os = "windows")]
 pub use host_live::{host_live_lines, HostLiveGrant, HostLiveRecording};
 #[cfg(target_os = "windows")]
-pub use host_video::host_episode_lines;
+pub use host_video::{host_episode_lines, HostVideoLine};
 pub use host_video::open_host_video;
 mod accounts;
+mod availability;
+mod site_batch;
 pub use accounts::{SiteAccount, SiteCookie, SiteDocumentSession};
 mod game;
 mod tavern_resource;
@@ -54,7 +56,7 @@ mod recordings;
 pub use recordings::LiveRecording;
 mod live_chat;
 pub use live_chat::{ChatMessage, LiveChatOutput};
-pub use plugins::{BundledScripts, PluginChange, PluginOffer, PluginUpdates};
+pub use plugins::{BundledScripts, PluginChange, PluginOffer, PluginUpdates, RepositoryReview};
 pub use updates::{AppRelease, UpdateProgress};
 
 #[derive(Debug, thiserror::Error, uniffi::Error)]
@@ -89,12 +91,76 @@ pub enum SourceFailure {
     Dns,
     #[error("limit")]
     Limit,
+    #[error("address_rejected")]
+    AddressRejected,
+    #[error("proxy")]
+    Proxy,
     #[error("access_denied")]
     AccessDenied,
     #[error("not_found")]
     NotFound,
+    #[error("plugin_version")]
+    PluginVersion { kind: String, version: String },
 }
 type Result<T> = std::result::Result<T, SourceFailure>;
+
+#[uniffi::export(callback_interface)]
+pub trait SystemProxyResolver: Send + Sync {
+    /// Empty string for DIRECT, HTTP(S) proxy URL for a tunnel, None on failure.
+    fn resolve(&self, origin: String) -> Option<String>;
+}
+
+#[uniffi::export]
+pub fn valid_model_endpoint(endpoint: String) -> bool {
+    park_net::valid_model_endpoint(&endpoint)
+}
+
+#[uniffi::export]
+pub fn valid_site_doh(endpoint: String) -> bool {
+    park_net::valid_doh(&endpoint)
+}
+
+#[uniffi::export]
+pub fn configure_site_doh(endpoint: String) -> bool {
+    park_net::configure_doh(&endpoint)
+}
+
+/// Windows' managed HTTP handler uses the same resolver and public address policy.
+#[uniffi::export]
+pub fn resolve_site_doh(
+    host: String,
+    proxy: Box<dyn crate::SystemProxyResolver>,
+    system_roots: Vec<Vec<u8>>,
+) -> Vec<String> {
+    let Some(endpoint) = park_net::current_doh() else {
+        return vec![];
+    };
+    let Ok(transport) = Transport::with_system_trust(
+        Some(Arc::new(move |origin| proxy.resolve(origin))),
+        system_roots,
+    ) else {
+        return vec![];
+    };
+    let Ok(runtime) = playback_runtime() else {
+        return vec![];
+    };
+    runtime
+        .block_on(transport.resolve_doh(&endpoint, &host))
+        .unwrap_or_default()
+        .into_iter()
+        .map(|addr| addr.ip().to_string())
+        .collect()
+}
+
+#[uniffi::export]
+pub fn set_source_app_foreground(visible: bool) {
+    park_runtime::set_app_foreground(visible);
+}
+
+#[uniffi::export]
+pub fn source_hidden_millis() -> u64 {
+    park_runtime::hidden_time().as_millis() as u64
+}
 
 #[uniffi::export(callback_interface)]
 pub trait SourceBrowser: Send + Sync {
@@ -122,6 +188,8 @@ impl park_runtime::BrowserTransport for BrowserTransportBridge {
             .to_string();
         let mut request = request;
         request["requestId"] = serde_json::Value::String(id.clone());
+        request["foregroundBudget"] = call.uses_foreground_time().into();
+        request["remainingMs"] = (call.remaining().as_millis() as u64).into();
         let browser = self.0.clone();
         let source_owned = source.to_owned();
         let payload = request.to_string();
@@ -146,6 +214,10 @@ impl park_runtime::BrowserTransport for BrowserTransportBridge {
         let value: serde_json::Value =
             serde_json::from_str(&raw).map_err(|_| park_runtime::Error::Network)?;
         if let Some(error) = value["error"].as_str() {
+            // Keep the recovery marker for the runtime's network retry decision.
+            if value["recoveryAttempted"] == true && matches!(error, "NETWORK" | "CONNECTION") {
+                return Ok(value);
+            }
             return Err(match error {
                 "CANCELLED" => park_runtime::Error::Cancelled,
                 "TIMEOUT" => park_runtime::Error::Timeout,
@@ -186,8 +258,11 @@ impl From<park_runtime::Error> for SourceFailure {
             park_runtime::Error::Timeout => Self::Timeout,
             park_runtime::Error::Network => Self::Network,
             park_runtime::Error::Dns => Self::Dns,
+            park_runtime::Error::AddressRejected => Self::AddressRejected,
+            park_runtime::Error::Proxy => Self::Proxy,
             park_runtime::Error::Limit => Self::Limit,
             park_runtime::Error::Config => Self::Configuration,
+            park_runtime::Error::Incompatible => Self::Unsupported,
             park_runtime::Error::Script => Self::Parse,
             _ => Self::Unavailable,
         }
@@ -195,9 +270,11 @@ impl From<park_runtime::Error> for SourceFailure {
 }
 #[derive(Object)]
 pub struct SourceService {
+    persistent_cache: std::sync::OnceLock<PathBuf>,
     catalog: Arc<SourceCatalog>,
     routes: Arc<RouteHost>,
     translations: std::sync::Mutex<translation::TranslationState>,
+    covers: std::sync::Mutex<std::collections::HashMap<String, std::sync::Weak<SourceImages>>>,
 }
 
 #[uniffi::export(callback_interface)]
@@ -207,6 +284,17 @@ pub trait TavernOutput: Send + Sync {
 
 #[uniffi::export]
 impl SourceService {
+    /// Configure managed images and discovery metadata before the first read.
+    /// Temporary downloads, image leases and playback stay in the OS cache.
+    pub fn set_persistent_cache_directory(&self, directory: String) {
+        let _ = self.persistent_cache.set(directory.into());
+    }
+
+    pub fn set_app_version(&self, version: String) -> Result<()> {
+        self.catalog
+            .set_compatibility(&version, plugins::api())
+            .map_err(Into::into)
+    }
     pub fn tavern_models(
         &self,
         base: String,
@@ -282,44 +370,7 @@ fn check_browser_resource(
     headers: &serde_json::Value,
     bytes: &[u8],
 ) -> std::result::Result<(), park_net::Error> {
-    use std::sync::LazyLock;
-    static CHALLENGE: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(r#"(?i)_cf_chl_opt\s*=|\bid\s*=\s*["'](?:challenge-form|cf-challenge-running)["']|<title[^>]*>\s*(?:Just a moment(?:\.{3}|…)?\s*</title>|Attention Required!?\s*\|\s*Cloudflare\b)"#).unwrap()
-    });
-    if headers["cf-mitigated"] == "challenge" {
-        return Err(park_net::Error::ConfirmationRequired);
-    }
-    let prefix = &bytes[..bytes.len().min(65536)];
-    let declared_html = headers["content-type"].as_str().is_some_and(|value| {
-        value
-            .split(';')
-            .next()
-            .unwrap_or_default()
-            .trim()
-            .eq_ignore_ascii_case("text/html")
-    });
-    let start = prefix
-        .strip_prefix(b"\xef\xbb\xbf")
-        .unwrap_or(prefix)
-        .trim_ascii_start();
-    if !start.starts_with(b"<") {
-        return Ok(());
-    }
-    if !declared_html
-        && ![b"<!doctype html".as_slice(), b"<html", b"<title", b"<head"]
-            .iter()
-            .any(|tag| {
-                start
-                    .get(..tag.len())
-                    .is_some_and(|s| s.eq_ignore_ascii_case(tag))
-            })
-    {
-        return Ok(());
-    }
-    if CHALLENGE.is_match(&String::from_utf8_lossy(prefix)) {
-        return Err(park_net::Error::ConfirmationRequired);
-    }
-    if (200..300).contains(&status) {
+    if park_runtime::browser_document(headers, bytes)? && (200..300).contains(&status) {
         return Err(park_net::Error::Blocked);
     }
     Ok(())
@@ -546,6 +597,16 @@ pub struct VideoLines {
 #[derive(Object)]
 pub struct WebPlayback(park_net::WebNavigation);
 
+/// Windows 由同一插件实例提供网页入口，导航策略与移动端共享。
+#[cfg(target_os = "windows")]
+#[uniffi::export]
+pub fn host_web_playback(entry: String) -> Result<Arc<WebPlayback>> {
+    let value = serde_json::from_str(&entry).map_err(|_| SourceFailure::Unsupported)?;
+    let navigation =
+        park_net::WebNavigation::from_plugin(&value).map_err(|_| SourceFailure::Unsupported)?;
+    Ok(Arc::new(WebPlayback(navigation)))
+}
+
 #[uniffi::export]
 impl WebPlayback {
     pub fn url(&self) -> String {
@@ -574,7 +635,7 @@ fn open_source_service(
     support: String,
     cache_directory: String,
     polyfills: String,
-    proxy: String,
+    proxy: Box<dyn crate::SystemProxyResolver>,
     system_roots: Vec<Vec<u8>>,
     browser: Option<Arc<dyn park_runtime::BrowserTransport>>,
 ) -> Result<Arc<SourceService>> {
@@ -604,9 +665,11 @@ fn open_source_service(
         None => SourceCatalog::new(&root, polyfills, sessions, routes.transport.clone()),
     };
     Ok(Arc::new(SourceService {
+        persistent_cache: Default::default(),
         catalog: Arc::new(catalog),
         routes,
-        translations: Default::default(),
+        translations: std::sync::Mutex::new(translation::TranslationState::new(root)),
+        covers: Default::default(),
     }))
 }
 
@@ -617,7 +680,7 @@ impl SourceService {
         support: String,
         cache_directory: String,
         polyfills: String,
-        proxy: String,
+        proxy: Box<dyn crate::SystemProxyResolver>,
         system_roots: Vec<Vec<u8>>,
     ) -> Result<Arc<Self>> {
         open_source_service(
@@ -634,7 +697,7 @@ impl SourceService {
         support: String,
         cache_directory: String,
         polyfills: String,
-        proxy: String,
+        proxy: Box<dyn crate::SystemProxyResolver>,
         system_roots: Vec<Vec<u8>>,
         browser: Box<dyn SourceBrowser>,
     ) -> Result<Arc<Self>> {
@@ -647,6 +710,9 @@ impl SourceService {
             Some(Arc::new(BrowserTransportBridge(Arc::from(browser)))),
         )
     }
+    pub fn set_site_dns_fallback(&self, enabled: bool) {
+        self.routes.transport.set_site_dns_fallback(enabled);
+    }
     pub fn video_lines(
         &self,
         source: String,
@@ -654,7 +720,7 @@ impl SourceService {
         chapter: String,
         request: Arc<Request>,
     ) -> Result<Arc<VideoLines>> {
-        let budget = Invocation::child(Duration::from_secs(45), &request.cancelled);
+        let budget = request.invocation(45);
         let args = [work.as_str().into(), chapter.as_str().into()];
         let trace = Arc::new(park_net::ReadScope::observe_single_get());
         let (manifest, result, digest) = self.catalog.invoke_identified(
@@ -804,7 +870,7 @@ impl RouteHost {
     fn open(
         cache: String,
         sessions: Arc<Sessions>,
-        proxy: String,
+        proxy: Box<dyn crate::SystemProxyResolver>,
         system_roots: Vec<Vec<u8>>,
     ) -> Result<Arc<Self>> {
         Self::open_with_browser(cache, sessions, proxy, system_roots, None)
@@ -813,23 +879,16 @@ impl RouteHost {
     fn open_with_browser(
         cache: String,
         sessions: Arc<Sessions>,
-        proxy: String,
+        proxy: Box<dyn crate::SystemProxyResolver>,
         system_roots: Vec<Vec<u8>>,
         browser: Option<Arc<dyn park_media::BrowserFetcher>>,
     ) -> Result<Arc<Self>> {
-        let proxy = if proxy.trim().is_empty() {
-            None
-        } else {
-            let url = if proxy.contains("://") {
-                proxy
-            } else {
-                format!("http://{proxy}")
-            };
-            Some(Url::parse(&url).map_err(|_| SourceFailure::Unavailable)?)
-        };
         let transport = Arc::new(
-            Transport::with_system_trust(proxy, system_roots)
-                .map_err(|_| SourceFailure::Unavailable)?,
+            Transport::with_system_trust(
+                Some(Arc::new(move |origin| proxy.resolve(origin))),
+                system_roots,
+            )
+            .map_err(|_| SourceFailure::Unavailable)?,
         );
         let runtime = playback_runtime()?;
         Ok(Arc::new(Self {
@@ -1003,7 +1062,7 @@ impl PlaybackSession {
     }
 }
 
-pub use discovery::{search_work_refs, WorkReference};
+pub use discovery::{matching_work_ids, search_work_refs, WorkReference};
 
 #[cfg(test)]
 mod tests {

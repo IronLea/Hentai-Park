@@ -40,13 +40,13 @@ internal fun JSONObject.postDetail(scope: JSONObject): JSONObject {
     return post.put("blocks",blocks).put("downloadScope",scope)
 }
 
-internal suspend fun readSubscriptionPost(reader: ManualSiteReader, context: Context, proxy: String, source: String,
+internal suspend fun readSubscriptionPost(reader: ManualSiteReader, context: Context, source: String,
                                           target: String, id: String): JSONObject? {
     val visited = mutableSetOf<String>()
     var cursor: String? = null
     do {
         val args = JSONArray().put(target).put(JSONObject().put("cursor", cursor ?: JSONObject.NULL))
-        val batch = JSONObject(reader.read(context,proxy) { service, request ->
+        val batch = JSONObject(reader.read(context) { service, request ->
             service.browse(source, BrowseMethod.SUBSCRIPTION_POSTS, args.toString(), request)
         })
         val post = batch.getJSONArray("items").objects().find { it.optString("id") == id }
@@ -57,6 +57,7 @@ internal suspend fun readSubscriptionPost(reader: ManualSiteReader, context: Con
     } while (true)
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun SubscriptionEvents(store: ProgressStore, prefs: ReaderPreferences, revision: Int,
                                 open: (SubscriptionRead) -> Unit) {
@@ -69,7 +70,6 @@ internal fun SubscriptionEvents(store: ProgressStore, prefs: ReaderPreferences, 
     var loadFailed by remember { mutableStateOf(false) }
     var editing by remember { mutableStateOf(false) }
     var editFailed by remember { mutableStateOf(false) }
-    var menu by remember { mutableStateOf(false) }
     var deletion by rememberSaveable { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
@@ -85,7 +85,7 @@ internal fun SubscriptionEvents(store: ProgressStore, prefs: ReaderPreferences, 
                 val args = JSONArray().put(target.work)
                 val saved = withContext(Dispatchers.IO) { store.storedWork(target.source, target.work) }
                 if (saved != null) args.put(JSONObject(saved))
-                val detail = JSONObject(reader.read(context, prefs.proxy) { service, request ->
+                val detail = JSONObject(reader.read(context) { service, request ->
                     service.browse(target.source, BrowseMethod.DETAIL, args.toString(), request)
                 })
                 require(detail.optString("id",target.work)==target.work && detail.optString("title").isNotBlank())
@@ -125,14 +125,16 @@ internal fun SubscriptionEvents(store: ProgressStore, prefs: ReaderPreferences, 
             finally { editing = false }
         }
     }
-    Box(Modifier.padding(horizontal=16.dp)) {
-        ParkTool(prefs.tr("管理"), R.drawable.more_action, enabled = rows.isNotEmpty() && !editing && !loading) { menu=true }
-        DropdownMenu(menu, { menu = false }) {
-            DropdownMenuItem(text = { Text(prefs.tr("全部标为已读")) }, onClick = {
-                menu = false
-                change { store.readAllSubscriptionEvents() }
-            })
-            DropdownMenuItem(text = { Text(prefs.tr("清空订阅更新")) }, onClick = { menu = false; deletion = "" })
+    FlowRow(
+        Modifier.fillMaxWidth().padding(horizontal = ParkGap.page),
+        horizontalArrangement = Arrangement.spacedBy(ParkGap.s),
+    ) {
+        val actionsEnabled = rows.isNotEmpty() && !editing && !loading
+        ParkTool(prefs.tr("全部标为已读"), R.drawable.read_action, enabled = actionsEnabled) {
+            change { store.readAllSubscriptionEvents() }
+        }
+        ParkTool(prefs.tr("清空订阅更新"), R.drawable.delete_action, enabled = actionsEnabled) {
+            deletion = ""
         }
     }
     HorizontalDivider(Modifier.padding(horizontal=16.dp), color=MaterialTheme.colorScheme.outlineVariant)
@@ -143,7 +145,7 @@ internal fun SubscriptionEvents(store: ProgressStore, prefs: ReaderPreferences, 
             TextButton(onClick = { openTarget(target) }, enabled = !editing) { Text(prefs.tr("重试")) }
         }
     }
-    LazyColumn {
+    if (loading && rows.isEmpty()) PageLoading() else LazyColumn {
         items(rows, key = { it.getString("key") }) { event ->
             ListItem(headlineContent = { Text(event.getString("title")) },
                 supportingContent = { Text(prefs.tr(if (event.getBoolean("unread")) "未读" else "已读")) },
@@ -159,7 +161,7 @@ internal fun SubscriptionEvents(store: ProgressStore, prefs: ReaderPreferences, 
         }
         item {
             when {
-                loading -> CircularProgressIndicator(Modifier.padding(16.dp))
+                loading -> InlineLoading()
                 loadFailed -> TextButton(onClick = { retry++ }) { Text(prefs.tr("重试")) }
                 more -> TextButton(onClick = { page++ }, enabled = !editing) { Text(prefs.tr("加载更多")) }
                 rows.isEmpty() -> Text(prefs.tr("暂无订阅更新"), Modifier.padding(16.dp))
@@ -172,7 +174,7 @@ internal fun SubscriptionEvents(store: ProgressStore, prefs: ReaderPreferences, 
             confirmButton = { TextButton(onClick = {
                 deletion = null
                 change { store.removeSubscriptionEvents(key.ifEmpty { null }) }
-            }) { Text(prefs.tr(if (key.isEmpty()) "清空" else "删除")) } },
+            }) { Text(prefs.tr(if (key.isEmpty()) "清空" else "删除"), color = MaterialTheme.colorScheme.error) } },
             dismissButton = { TextButton(onClick = { deletion = null }) { Text(prefs.tr("取消")) } })
     }
 }

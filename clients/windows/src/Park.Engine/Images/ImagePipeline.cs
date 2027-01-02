@@ -26,8 +26,101 @@ public sealed class ImagePipeline
     // 只记住本次运行中通过浏览器成功下载并通过格式检查的站点与主机组合。
     private readonly ConcurrentDictionary<(string Site, string Host), bool> _browserHosts = new();
     public Func<SourceManifest, Uri, IReadOnlyDictionary<string, string>, CancellationToken, Task<byte[]>>? BrowserImage { get; set; }
-    private readonly SemaphoreSlim _disk = new(1, 1);
+    private readonly SemaphoreSlim _clearGate = new(1, 1);
+    private readonly Lock _gateLock = new();
+    private int _activeDiskOps;
+    private bool _clearing;
     private long _generation;
+    private TaskCompletionSource _cleared = CompletedSignal();
+    private TaskCompletionSource _drained = CompletedSignal();
+    private readonly ConcurrentDictionary<string, TaskCompletionSource> _pendingImages = new();
+
+    private const int MaxMemoryCacheBytes = 32 * 1024 * 1024;
+    private const int MaxMemoryEntryBytes = 1024 * 1024;
+    private readonly Lock _memLock = new();
+    private readonly Dictionary<string, LinkedListNode<(string Key, byte[] Bytes)>> _memMap = new(StringComparer.Ordinal);
+    private readonly LinkedList<(string Key, byte[] Bytes)> _memLru = new();
+    private long _memBytes;
+
+    private static TaskCompletionSource CompletedSignal()
+    {
+        var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        tcs.SetResult();
+        return tcs;
+    }
+
+    private async Task<long> EnterDiskOpAsync(CancellationToken ct)
+    {
+        while (true)
+        {
+            Task wait;
+            lock (_gateLock)
+            {
+                if (!_clearing)
+                {
+                    if (++_activeDiskOps == 1)
+                        _drained = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    return _generation;
+                }
+                wait = _cleared.Task;
+            }
+            await wait.WaitAsync(ct).ConfigureAwait(false);
+        }
+    }
+
+    private void ExitDiskOp()
+    {
+        TaskCompletionSource? signal = null;
+        lock (_gateLock)
+        {
+            if (--_activeDiskOps == 0) signal = _drained;
+        }
+        signal?.TrySetResult();
+    }
+
+    private byte[]? TryReadMemoryCache(string key)
+    {
+        lock (_memLock)
+        {
+            if (!_memMap.TryGetValue(key, out var node)) return null;
+            _memLru.Remove(node);
+            _memLru.AddFirst(node);
+            return node.Value.Bytes;
+        }
+    }
+
+    private void WriteMemoryCache(string key, byte[] bytes)
+    {
+        if (bytes.Length == 0 || bytes.Length > MaxMemoryEntryBytes) return;
+        lock (_memLock)
+        {
+            if (_memMap.TryGetValue(key, out var existing))
+            {
+                _memBytes -= existing.Value.Bytes.Length;
+                _memLru.Remove(existing);
+                _memMap.Remove(key);
+            }
+            while (_memBytes + bytes.Length > MaxMemoryCacheBytes && _memLru.Last is { } oldest)
+            {
+                _memBytes -= oldest.Value.Bytes.Length;
+                _memMap.Remove(oldest.Value.Key);
+                _memLru.RemoveLast();
+            }
+            var node = _memLru.AddFirst((key, bytes));
+            _memMap[key] = node;
+            _memBytes += bytes.Length;
+        }
+    }
+
+    private void ClearMemoryCache()
+    {
+        lock (_memLock)
+        {
+            _memMap.Clear();
+            _memLru.Clear();
+            _memBytes = 0;
+        }
+    }
 
     public ImagePipeline(ParkHttpService http, Func<SourceManifest, CancellationToken, Task<SourceManifest>> imageManifest)
     {
@@ -65,7 +158,8 @@ public sealed class ImagePipeline
                             throw new SourceError("BLOCKED", "无效的图片地址");
                         bool anonymous = manifest is null || !PublicAddressValidator.HostInDomains(next.IdnHost, manifest.Domains) ||
                             !StringComparer.OrdinalIgnoreCase.Equals(primary.GetLeftPart(UriPartial.Authority), next.GetLeftPart(UriPartial.Authority));
-                        var bytes = await FetchConfiguredImageAsync(manifest, urls[i], actual.Headers, ct, anonymous).ConfigureAwait(false);
+                        var bytes = await FetchConfiguredImageAsync(manifest, urls[i], actual.Headers, ct, anonymous,
+                            primaryPage: i == 0).ConfigureAwait(false);
                         return NeedsComicPageTransform(actual)
                             ? await ComicPageImage.PrepareAsync(bytes, actual.Transform!.Segments, ct).ConfigureAwait(false)
                             : bytes;
@@ -85,16 +179,18 @@ public sealed class ImagePipeline
         SourceManifest? source,
         string url,
         IReadOnlyDictionary<string, string>? extraHeaders = null,
-        CancellationToken ct = default, bool anonymous = false)
+        CancellationToken ct = default, bool anonymous = false, bool refresh = false)
     {
         ct.ThrowIfCancellationRequested();
         var manifest = source is null ? null : await _imageManifest(source, ct).ConfigureAwait(false);
-        return await FetchConfiguredImageAsync(manifest, url, extraHeaders, ct, anonymous).ConfigureAwait(false);
+        return await FetchConfiguredImageAsync(manifest, url, extraHeaders, ct, anonymous, refresh: refresh).ConfigureAwait(false);
     }
 
-    // 章节与普通封面共用下载、解密和缓存，外站页或跨源备用地址不携带插件头，也不进入浏览器。
+    // 外部原图可携带清单中明确声明的站点根来源，不带页面参数、凭据或其它请求头。
+    // 跨源备用地址始终匿名，不能继承此来源。
     private async Task<byte[]> FetchConfiguredImageAsync(SourceManifest? source, string url,
-        IReadOnlyDictionary<string, string>? extraHeaders, CancellationToken ct, bool anonymous)
+        IReadOnlyDictionary<string, string>? extraHeaders, CancellationToken ct, bool anonymous, bool primaryPage = false,
+        bool refresh = false)
     {
         if (!Uri.TryCreate(url, UriKind.Absolute, out var uri) || uri.Scheme != Uri.UriSchemeHttps ||
             !uri.IsDefaultPort || uri.UserInfo.Length > 0)
@@ -108,9 +204,18 @@ public sealed class ImagePipeline
             if (source != null) AddImageHeaders(headers, source.ImageHeaders, source);
             if (extraHeaders != null) AddImageHeaders(headers, extraHeaders, source);
         }
+        else if (primaryPage && source != null && source.ImageHeaders.TryGetValue("Referer", out var referer) &&
+            Uri.TryCreate(referer, UriKind.Absolute, out var origin) && origin.Scheme == "https" &&
+            origin.IsDefaultPort && origin.UserInfo.Length == 0 && referer == origin.GetLeftPart(UriPartial.Authority) + "/" &&
+            PublicAddressValidator.HostInDomains(origin.IdnHost, source.Domains))
+        {
+            headers["referer"] = referer;
+        }
         var decryptSpec = source?.ImageDecrypt;
         // 相同地址在不同 Referer 或 Accept 下可能返回不同图片。已有无请求头缓存仍保持原身份。
         var cacheIdentity = $"{partition}|{url}|{decryptSpec?.Type}:{decryptSpec?.Key}:{decryptSpec?.Iv}";
+        if (decryptSpec?.Padding is string padding) cacheIdentity += $"|padding={padding}";
+        if (decryptSpec?.Bytes is int prefixLength) cacheIdentity += $"|bytes={prefixLength}";
         if (anonymous) cacheIdentity = "anonymous|" + cacheIdentity;
         if (headers.Count > 0)
             cacheIdentity += "|" + JsonSerializer.Serialize(headers.OrderBy(pair => pair.Key, StringComparer.OrdinalIgnoreCase));
@@ -124,7 +229,7 @@ public sealed class ImagePipeline
                 try
                 {
                     var raw = await _http.DownloadBytesValidatedAsync(uri, headers, MaxImageBytes, ct).ConfigureAwait(false);
-                    return ProcessImagePayload(raw, decryptSpec);
+                    return ProcessImagePayload(raw, decryptSpec, uri.AbsoluteUri);
                 }
                 // 拒绝普通 HTTP 或返回非图片时，才按插件声明切换传输。取消、限流和安全错误直接上报。
                 catch (SourceError e) when (declared && (e is { Code: "HTTP", Status: 403 } or { Code: "PARSE" }))
@@ -133,10 +238,10 @@ public sealed class ImagePipeline
                 }
             }
             var bytes = await browser!(source!, uri, headers, ct).ConfigureAwait(false);
-            var decoded = ProcessImagePayload(bytes, decryptSpec);
+            var decoded = ProcessImagePayload(bytes, decryptSpec, uri.AbsoluteUri);
             _browserHosts.TryAdd(key, true);
             return decoded;
-        }, ct).ConfigureAwait(false);
+        }, ct, refresh).ConfigureAwait(false);
     }
 
     // Windows 的临时浏览器只支持声明的同源读取。其余 CDN 继续走不携带站点凭据的原生通道。
@@ -180,91 +285,257 @@ public sealed class ImagePipeline
         var cacheHash = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(cacheIdentity)));
         var cacheFile = Path.Combine(AppPaths.CacheDir, "images", partition, $"{cacheHash}.img");
 
-        long generation;
-        await _disk.WaitAsync(ct).ConfigureAwait(false);
+        // A concurrent list/detail read waits for the writer, then checks the
+        // same file. Each caller keeps its own cancellation and retry policy.
+        var writer = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        while (true)
+        {
+            var current = _pendingImages.GetOrAdd(cacheFile, writer);
+            if (ReferenceEquals(current, writer)) break;
+            await current.Task.WaitAsync(ct).ConfigureAwait(false);
+        }
         try
         {
-            generation = _generation;
-            if (!refresh && File.Exists(cacheFile))
+            return await ReadOrLoadAsync(cacheFile, load, ct, refresh).ConfigureAwait(false);
+        }
+        finally
+        {
+            _pendingImages.TryRemove(cacheFile, out _);
+            writer.TrySetResult();
+        }
+    }
+
+    private async Task<byte[]> ReadOrLoadAsync(string cacheFile, Func<Task<byte[]>> load,
+        CancellationToken ct, bool refresh)
+    {
+        long generation = await EnterDiskOpAsync(ct).ConfigureAwait(false);
+        try
+        {
+            if (!refresh)
             {
-                var cached = await File.ReadAllBytesAsync(cacheFile, ct).ConfigureAwait(false);
-                if (IsSupportedImageMagic(cached)) return cached;
-                try { File.Delete(cacheFile); } catch (IOException) { }
+                if (TryReadMemoryCache(cacheFile) is { } memHit) return memHit;
+                if (File.Exists(cacheFile))
+                {
+                    var file = new FileInfo(cacheFile);
+                    if (!file.Attributes.HasFlag(FileAttributes.ReparsePoint))
+                    {
+                        if (file.Length is > 0 and <= MaxImageBytes)
+                        {
+                            var cached = await File.ReadAllBytesAsync(cacheFile, ct).ConfigureAwait(false);
+                            if (IsSupportedImageMagic(cached))
+                            {
+                                WriteMemoryCache(cacheFile, cached);
+                                return cached;
+                            }
+                        }
+                        file.Delete();
+                    }
+                }
             }
         }
-        finally { _disk.Release(); }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            // A removed or unreadable cache entry is a miss, not a failed network load.
+        }
+        finally { ExitDiskOp(); }
 
         var decoded = await load().ConfigureAwait(false);
 
-        await _disk.WaitAsync(ct).ConfigureAwait(false);
+        var writeGen = await EnterDiskOpAsync(ct).ConfigureAwait(false);
         try
         {
-            if (generation == _generation)
+            if (writeGen == generation)
+            {
+                WriteMemoryCache(cacheFile, decoded);
                 await AppPaths.WriteFileAtomicAsync(cacheFile, decoded, ct).ConfigureAwait(false);
+            }
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch
         {
             // Disk cache failure never blocks image rendering
         }
-
-        finally { _disk.Release(); }
+        finally { ExitDiskOp(); }
         return decoded;
     }
 
-    public async Task ClearCacheAsync()
+    private static IEnumerable<FileInfo> CacheFiles()
     {
-        await _disk.WaitAsync().ConfigureAwait(false);
-        try
+        var root = new DirectoryInfo(Path.Combine(AppPaths.CacheDir, "images"));
+        if (!root.Exists) yield break;
+        if (root.Attributes.HasFlag(FileAttributes.ReparsePoint) || root.Parent!.Attributes.HasFlag(FileAttributes.ReparsePoint))
+            throw new IOException();
+        foreach (var partition in root.EnumerateDirectories())
         {
-            _generation++;
-            await Task.Run(() =>
+            if (partition.Attributes.HasFlag(FileAttributes.ReparsePoint)) continue;
+            foreach (var file in partition.EnumerateFiles("*.img"))
             {
-                var root = new DirectoryInfo(Path.Combine(AppPaths.CacheDir, "images"));
-                if (!root.Exists) return;
-                if (root.Attributes.HasFlag(FileAttributes.ReparsePoint) || root.Parent!.Attributes.HasFlag(FileAttributes.ReparsePoint))
-                    throw new IOException();
-                foreach (var partition in root.EnumerateDirectories())
-                {
-                    if (partition.Attributes.HasFlag(FileAttributes.ReparsePoint)) continue;
-                    foreach (var file in partition.EnumerateFiles("*.img"))
-                    {
-                        var key = Path.GetFileNameWithoutExtension(file.Name);
-                        if (key.Length == 64 && key.All(char.IsAsciiHexDigit) && !file.Attributes.HasFlag(FileAttributes.ReparsePoint))
-                            file.Delete();
-                    }
-                }
-            }).ConfigureAwait(false);
+                var key = Path.GetFileNameWithoutExtension(file.Name);
+                if (key.Length == 64 && key.All(char.IsAsciiHexDigit) && !file.Attributes.HasFlag(FileAttributes.ReparsePoint))
+                    yield return file;
+            }
         }
-        finally { _disk.Release(); }
     }
 
-    public static byte[] ProcessImagePayload(byte[] raw, ImageDecryptSpec? decryptSpec)
+    public Task<long> CacheBytesAsync() => Task.Run(() => CacheFiles().Sum(file => file.Length));
+
+    public async Task ClearCacheAsync()
+    {
+        await _clearGate.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            Task wait;
+            lock (_gateLock)
+            {
+                _clearing = true;
+                _cleared = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                _generation++;
+                wait = _drained.Task;
+            }
+            ClearMemoryCache();
+            await wait.ConfigureAwait(false);
+            await Task.Run(() =>
+            {
+                foreach (var file in CacheFiles()) file.Delete();
+            }).ConfigureAwait(false);
+        }
+        finally
+        {
+            TaskCompletionSource signal;
+            lock (_gateLock)
+            {
+                _clearing = false;
+                signal = _cleared;
+            }
+            signal.TrySetResult();
+            _clearGate.Release();
+        }
+    }
+
+    public static byte[] ProcessImagePayload(byte[] raw, ImageDecryptSpec? decryptSpec, string? imageUrl = null)
     {
         if (IsSupportedImageMagic(raw))
             return raw;
 
-        if (decryptSpec is not null && string.Equals(decryptSpec.Type, "aes-cbc", StringComparison.OrdinalIgnoreCase))
+        if (decryptSpec is not null)
         {
-            var keyBytes = Encoding.UTF8.GetBytes(decryptSpec.Key);
-            var ivBytes = Encoding.UTF8.GetBytes(decryptSpec.Iv);
-            if (keyBytes.Length is not (16 or 24 or 32) || ivBytes.Length != 16)
-                throw new SourceError("CONFIG", "图片解密配置无效");
-
             byte[] plain;
-            try
+            if (string.Equals(decryptSpec.Type, "aes-cbc", StringComparison.OrdinalIgnoreCase))
             {
-                using var aes = Aes.Create();
-                aes.Key = keyBytes;
-                aes.IV = ivBytes;
-                aes.Mode = CipherMode.CBC;
-                aes.Padding = PaddingMode.PKCS7;
-                using var dec = aes.CreateDecryptor();
-                plain = dec.TransformFinalBlock(raw, 0, raw.Length);
+                var keyBytes = Encoding.UTF8.GetBytes(decryptSpec.Key);
+                var ivBytes = Encoding.UTF8.GetBytes(decryptSpec.Iv);
+                if (keyBytes.Length is not (16 or 24 or 32) || ivBytes.Length != 16)
+                    throw new SourceError("CONFIG", "图片解密配置无效");
+                try
+                {
+                    using var aes = Aes.Create();
+                    aes.Key = keyBytes;
+                    aes.IV = ivBytes;
+                    aes.Mode = CipherMode.CBC;
+                    aes.Padding = PaddingMode.PKCS7;
+                    using var dec = aes.CreateDecryptor();
+                    plain = dec.TransformFinalBlock(raw, 0, raw.Length);
+                }
+                catch (CryptographicException)
+                {
+                    throw new SourceError("PARSE", "图片解密失败");
+                }
             }
-            catch (CryptographicException)
+            else if (string.Equals(decryptSpec.Type, "aes-cbc-file", StringComparison.OrdinalIgnoreCase))
             {
-                throw new SourceError("PARSE", "图片解密失败");
+                var keyBytes = FilenameMd5(imageUrl);
+                try
+                {
+                    using var aes = Aes.Create();
+                    aes.Key = keyBytes;
+                    aes.IV = keyBytes;
+                    aes.Mode = CipherMode.CBC;
+                    aes.Padding = decryptSpec.Padding == "none" ? PaddingMode.None : PaddingMode.PKCS7;
+                    using var dec = aes.CreateDecryptor();
+                    plain = dec.TransformFinalBlock(raw, 0, raw.Length);
+                }
+                catch (CryptographicException)
+                {
+                    throw new SourceError("PARSE", "图片解密失败");
+                }
+            }
+            else if (string.Equals(decryptSpec.Type, "aes-ecb", StringComparison.OrdinalIgnoreCase))
+            {
+                var keyBytes = Encoding.UTF8.GetBytes(decryptSpec.Key);
+                if (keyBytes.Length is not (16 or 24 or 32))
+                    throw new SourceError("CONFIG", "图片解密配置无效");
+                try
+                {
+                    using var aes = Aes.Create();
+                    aes.Key = keyBytes;
+                    aes.Mode = CipherMode.ECB;
+                    aes.Padding = decryptSpec.Padding == "none" ? PaddingMode.None : PaddingMode.PKCS7;
+                    using var dec = aes.CreateDecryptor();
+                    plain = dec.TransformFinalBlock(raw, 0, raw.Length);
+                }
+                catch (CryptographicException)
+                {
+                    throw new SourceError("PARSE", "图片解密失败");
+                }
+            }
+            else if (string.Equals(decryptSpec.Type, "xor", StringComparison.OrdinalIgnoreCase))
+            {
+                var keyBytes = Encoding.UTF8.GetBytes(decryptSpec.Key);
+                if (keyBytes.Length is < 1 or > 256 || decryptSpec.Bytes is <= 0 or > MaxImageBytes)
+                    throw new SourceError("CONFIG", "图片解密配置无效");
+                if (decryptSpec.Bytes is int limit)
+                {
+                    plain = raw.ToArray();
+                    var length = Math.Min(limit, plain.Length);
+                    for (var i = 0; i < length; i++)
+                        plain[i] ^= keyBytes[i % keyBytes.Length];
+                }
+                else
+                {
+                    try
+                    {
+                        var text = Encoding.UTF8.GetString(raw);
+                        var clean = string.Concat(text.Where(c => !char.IsWhiteSpace(c)));
+                        if (clean.Length == 0)
+                            throw new FormatException();
+                        plain = Convert.FromBase64String(clean);
+                        for (var i = 0; i < plain.Length; i++)
+                            plain[i] ^= keyBytes[i % keyBytes.Length];
+                    }
+                    catch (FormatException)
+                    {
+                        throw new SourceError("PARSE", "图片解密失败");
+                    }
+                }
+            }
+            else if (string.Equals(decryptSpec.Type, "base-envelope", StringComparison.OrdinalIgnoreCase))
+            {
+                var parts = Encoding.UTF8.GetString(raw).Trim().Split(':');
+                if (parts.Length != 4 || parts[0] != "base" || parts[1].Length == 0 || parts[3].Length == 0)
+                    throw new SourceError("PARSE", "图片解密失败");
+                try
+                {
+                    var keyBytes = SHA256.HashData(Encoding.UTF8.GetBytes(parts[1]));
+                    var b64 = parts[3].Replace('-', '+').Replace('_', '/').TrimEnd('=');
+                    b64 = b64.PadRight(b64.Length + ((4 - b64.Length % 4) % 4), '=');
+                    var cipherBytes = Convert.FromBase64String(b64);
+                    if (cipherBytes.Length == 0 || cipherBytes.Length % 16 != 0)
+                        throw new CryptographicException();
+                    using var aes = Aes.Create();
+                    aes.Key = keyBytes;
+                    aes.Mode = CipherMode.ECB;
+                    aes.Padding = PaddingMode.PKCS7;
+                    using var dec = aes.CreateDecryptor();
+                    plain = dec.TransformFinalBlock(cipherBytes, 0, cipherBytes.Length);
+                }
+                catch (Exception ex) when (ex is FormatException or CryptographicException)
+                {
+                    throw new SourceError("PARSE", "图片解密失败");
+                }
+            }
+            else
+            {
+                throw new SourceError("CONFIG", "图片解密配置无效");
             }
 
             if (IsSupportedImageMagic(plain))
@@ -272,6 +543,17 @@ public sealed class ImagePipeline
         }
 
         throw new SourceError("PARSE", "响应不是有效的图片格式");
+    }
+
+    private static byte[] FilenameMd5(string? imageUrl)
+    {
+        if (string.IsNullOrEmpty(imageUrl) || !Uri.TryCreate(imageUrl, UriKind.Absolute, out var uri))
+            throw new SourceError("CONFIG", "图片解密配置无效");
+        var name = uri.Segments.Length > 0 && !uri.AbsolutePath.EndsWith('/') ? uri.Segments[^1] : string.Empty;
+        var dot = name.IndexOf('.');
+        if (dot >= 0) name = name[..dot];
+        if (name.Length == 0) throw new SourceError("CONFIG", "图片解密配置无效");
+        return MD5.HashData(Encoding.UTF8.GetBytes(name));
     }
 
     public static bool IsSupportedImageMagic(ReadOnlySpan<byte> bytes)

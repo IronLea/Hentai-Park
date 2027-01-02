@@ -16,7 +16,7 @@ import uniffi.park_ffi.SitePreference
 import uniffi.park_ffi.SourceFailure
 
 @Composable
-internal fun SiteInteractionDialog(source:String,id:String,prefs:ReaderPreferences,dismiss:()->Unit){
+internal fun SiteInteractionDialog(source:String,id:String,prefs:ReaderPreferences,title:String,dismiss:()->Unit){
     val context=LocalContext.current
     val scope=rememberCoroutineScope()
     var rows by remember{mutableStateOf(emptyList<JSONObject>())}
@@ -25,9 +25,22 @@ internal fun SiteInteractionDialog(source:String,id:String,prefs:ReaderPreferenc
     var refresh by remember{mutableIntStateOf(0)}
     var pending by remember{mutableStateOf<SitePreference?>(null)}
     var label by remember{mutableStateOf("")}
+    var siteName by remember(source) { mutableStateOf(source) }
+    var accountName by remember(source) { mutableStateOf("") }
+    LaunchedEffect(source,refresh) {
+        try {
+            val site = JSONObject(sourceCall(context) { service,r -> service.sourceManifest(source,r) })
+            siteName = site.optString("name",source)
+            if (site.has("account")) {
+                val account = sourceCall(context) { service,r -> service.siteAccount(source,r) }
+                accountName = if (account.loggedIn) account.name else ""
+            }
+        } catch (e:CancellationException) { throw e }
+        catch (_:Exception) { accountName = "" }
+    }
     var ratingMenu by remember{mutableStateOf(false)}
     suspend fun update(change:SitePreference?){
-        try{rows=JSONArray(sourceCall(context,prefs.proxy){s,r->s.siteInteractions(source,id,change,r)}).objects();error=null}
+        try{rows=JSONArray(sourceCall(context){s,r->s.siteInteractions(source,id,change,r)}).objects();error=null}
         catch(e:CancellationException){throw e}
         catch(e:Exception){error=if(e is SourceFailure.Unsupported)"原站互动数据无效" else sourceMessage(e)}
         finally{busy=false}
@@ -36,21 +49,26 @@ internal fun SiteInteractionDialog(source:String,id:String,prefs:ReaderPreferenc
     fun propose(change:SitePreference,title:String){label=title;pending=change}
     AlertDialog(onDismissRequest={if(!busy || pending==null)dismiss()},title={Text(prefs.tr("原站互动"))},text={
         Column(Modifier.verticalScroll(rememberScrollState()),verticalArrangement=Arrangement.spacedBy(8.dp)){
+            Text(listOf(siteName, title.ifBlank { id }, accountName).filter { it.isNotBlank() }.joinToString(" · "))
             val problem=error
             when {
                 busy->LinearProgressIndicator(Modifier.fillMaxWidth())
                 pending!=null->{Text(label);Text(prefs.tr("使用当前登录账号，保存到原站用于表达喜好"))}
-                problem!=null->Failure(problem,prefs::tr){refresh++}
+                problem!=null->SourceReadFailure(source,problem,prefs){refresh++}
                 else->rows.forEach{row->
                     val type=row.getString("type")
                     if(type=="rating"){
                         val name=prefs.tr("原站评分")
                         Box{
-                            OutlinedButton(onClick={ratingMenu=true}){Text(if(row.isNull("value"))name else name+" · "+row.get("value"))}
-                            DropdownMenu(ratingMenu,{ratingMenu=false}){
-                                (1..10).forEach{n->
-                                    val stars=n/2.0
-                                    DropdownMenuItem(text={Text(stars.toString())},onClick={ratingMenu=false;propose(SitePreference.Rating(stars),"$name · $stars")})
+                            ParkSecondaryButton(onClick={ratingMenu=true}){Text(if(row.isNull("value"))name else name+" · "+row.get("value"))}
+                            ParkDropdownMenu(ratingMenu, { ratingMenu = false }) {
+                                val currentRating = if (row.isNull("value")) null else row.optDouble("value")
+                                (1..10).forEach { n ->
+                                    val stars = n / 2.0
+                                    ParkChoiceMenuItem(
+                                        label = stars.toString(),
+                                        selected = currentRating == stars,
+                                    ) { ratingMenu = false; propose(SitePreference.Rating(stars), "$name · $stars") }
                                 }
                             }
                         }
@@ -61,8 +79,8 @@ internal fun SiteInteractionDialog(source:String,id:String,prefs:ReaderPreferenc
                         val canChange=!now || row.optBoolean("canUnset",true)
                         TextButton(enabled=canChange,onClick={
                             val next=if(type=="like")SitePreference.Like(!now) else SitePreference.Favorite(!now)
-                            propose(next,if(now)title+" · "+prefs.tr("取消原站喜好") else title)
-                        }){Text(title+" · "+prefs.tr(if(!canChange)"已点赞，原站不支持取消" else if(now)"已保存到原站" else "未保存到原站"))}
+                            propose(next,if(now && type=="favorite")prefs.tr("取消原站收藏") else if(now)title+" · "+prefs.tr("取消原站喜好") else title)
+                        }){Text(title+" · "+prefs.tr(if(!canChange && type=="like")"已点赞，原站不支持取消" else if(now)"已保存到原站" else "未保存到原站"))}
                     }
                 }
             }

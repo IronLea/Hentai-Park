@@ -45,6 +45,26 @@ public sealed class WindowProgress : IAsyncDisposable
     public Task<bool> DeleteRecordingAsync(string id,Func<string,bool> accepts,CancellationToken ct)=>
         Run(_=>{if(!accepts(store.LiveRecordings()))return false;ct.ThrowIfCancellationRequested();store.DeleteRecording(id);return true;},ct);
     public Task<string> DictionaryInventoryAsync(CancellationToken ct) => Run(_ => store.DictionaryInventory(), ct);
+    public Task<TavernTextRevision[]> TavernVersionsAsync(string uid,CancellationToken ct) =>
+        Run(_ => store.TavernTextRevisions(uid),ct);
+    public Task<TavernChat> StartChatAsync(Func<ProgressStore, bool, TavernChat> create, bool privateSession,
+        Action<Action> authorize, CancellationToken ct) => Run(_ =>
+    {
+        if (privateSession) return create(store, true);
+        TavernChat? chat = null;
+        authorize(() => { ct.ThrowIfCancellationRequested(); chat = create(store, false); });
+        return chat ?? throw new InvalidOperationException("session_privacy_changed");
+    }, ct);
+
+    public Task<string> SaveAssetAsync(SourceTavernResource asset, string? bookTitle, CancellationToken ct) =>
+        Run(_ => bookTitle == null ? asset.Save(store) : asset.ImportRelatedBook(store, bookTitle), ct);
+
+    public Task<TavernChat> OpenSavedChatAsync(string id,Action<Action> authorize,CancellationToken ct) =>
+        Run(_ => {
+            TavernChat? chat=null;
+            authorize(()=> {ct.ThrowIfCancellationRequested(); chat=store.OpenTavernChat(id,false);});
+            return chat??throw new InvalidOperationException("session_privacy_changed");
+        },ct);
     public Task<TavernEntry[]> TavernCatalogAsync(CancellationToken ct) => Run(_ => store.TavernCatalog(), ct);
     public Task<string> SavedTavernBookAsync(string id,CancellationToken ct) =>
         Run(_ => store.TavernEditor(id,"lorebook",true).Content,ct);
@@ -86,11 +106,31 @@ public sealed class WindowProgress : IAsyncDisposable
     public Task<string> FavoriteCardStatsAsync(CancellationToken ct) =>
         Run(_ => store.FavoriteCardStats(), ct);
 
+    public Task<string> FavoriteUpdatesAsync(long? category, CancellationToken ct) =>
+        Run(_ => store.FavoriteUpdates(category), ct);
+    public Task<string?> StoredWorkAsync(string source, string work, CancellationToken ct) =>
+        Run(_ => store.StoredWork(source, work), ct);
+    public Task QueueUpdatesAsync(ChapterKey[] entries, Dictionary<string, string> types, string directory, CancellationToken ct) =>
+        Run(_ => { store.EnqueueFavoriteUpdates(entries, types, directory); return true; }, ct);
+
     public Task<HostFavoriteCheck?> BeginFavoriteCheckAsync(long? category, string manifests, string downloadDirectory, CancellationToken ct) =>
         Run(_ => store.BeginHostFavoriteCheck(category, manifests, downloadDirectory), ct);
 
     public Task<string> ApplyFavoriteDetailAsync(HostFavoriteCheck batch, int index, string detail, CancellationToken ct) =>
         Run(request => batch.ApplyDetail((ulong)index, detail, request), ct);
+
+    public Task<bool> RecordVisitAsync(string source, string summary, Action<Action> authorize, CancellationToken ct) =>
+        Run(_ =>
+        {
+            var saved = false;
+            authorize(() =>
+            {
+                ct.ThrowIfCancellationRequested();
+                store.SaveWorkSummary(source, summary, null);
+                saved = true;
+            });
+            return saved;
+        }, ct);
 
     public Task RemoveHistoryAsync(HistoryPosition[] entries, CancellationToken ct) =>
         Run(_ => { store.RemoveHistoryPositions(entries); return true; }, ct);
@@ -112,6 +152,9 @@ public sealed class WindowProgress : IAsyncDisposable
 
     public Task ReorderCategoriesAsync(long[] ids, CancellationToken ct) =>
         Run(_ => { store.ReorderCategories(ids); return true; }, ct);
+
+    public Task<bool> UndoFavoriteAsync(FavoriteUndo change, CancellationToken ct) =>
+        Run(_ => store.UndoFavorite(change), ct);
 
     public Task<SimilarFavorite?> SimilarFavoriteAsync(string source, string id, string title, CancellationToken ct) =>
         Run(_ => store.SimilarFavorite(source, id, title), ct);
@@ -143,6 +186,9 @@ public sealed class WindowProgress : IAsyncDisposable
     public Task RemoveSubscriptionAsync(string id, CancellationToken ct) => Run(_ => {store.RemoveSubscription(id); return true;}, ct);
     public Task ReadEventAsync(string id, CancellationToken ct) => Run(_ => {store.ReadSubscriptionEvent(id); return true;}, ct);
 
+    public Task<ulong> StorageCacheBytesAsync(string cacheDirectory, bool home, CancellationToken ct) =>
+        Run(_ => store.StorageCacheBytes(cacheDirectory, home), ct);
+
     public Task ClearStorageCacheAsync(string cacheDirectory, bool home, CancellationToken ct) =>
         Run(_ => { store.ClearStorageCache(cacheDirectory, home); return true; }, ct);
 
@@ -158,6 +204,12 @@ public sealed class WindowProgress : IAsyncDisposable
 
     public Task<ChapterProgress> TurnPageAsync(PageTurn turn, CancellationToken cancellation = default) =>
         Run(request => store.TurnPage(turn, request), cancellation);
+
+    public Task<ChapterProgress> SaveReadingProgressAsync(PageTurn turn, bool completed, CancellationToken cancellation = default) =>
+        Run(request => store.SaveReadingProgress(turn, completed, request), cancellation);
+
+    public Task<ChapterProgress> SaveBundlePositionAsync(ChapterKey parent, MediaPosition position, CancellationToken cancellation = default) =>
+        Run(request => store.SaveBundlePosition(parent, position, request), cancellation);
 
     public Task<ChapterProgress> SavePositionAsync(MediaPosition position, CancellationToken cancellation = default) =>
         Run(request => store.SavePosition(position,request), cancellation);
@@ -183,7 +235,11 @@ public sealed class WindowProgress : IAsyncDisposable
                 try
                 {
                     var result = action(request);
-                    linked.Token.ThrowIfCancellationRequested();
+                    if (linked.IsCancellationRequested)
+                    {
+                        if (result is IDisposable handle) handle.Dispose();
+                        linked.Token.ThrowIfCancellationRequested();
+                    }
                     return result;
                 }
                 catch (StorageException.Cancelled) when (linked.IsCancellationRequested)

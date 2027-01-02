@@ -9,9 +9,10 @@ export function DesktopBack({ location, navigate }: { location: string; navigate
   const kind = parts[1];
   const params = new URLSearchParams(query);
   const section = kind === 'settings' && params.has('section');
+  const updates = kind === 'library' && params.get('view') === 'recent';
   if (
-    !section &&
-    !['domain', 'sites', 'source', 'work', 'read', 'watch', 'channel', 'post', 'album', 'rankings', 'reverse-search', 'history', 'offline', 'tavern', 'logs', 'licenses'].includes(
+    !section && !updates &&
+    !['domain', 'sites', 'source', 'work', 'channel', 'post', 'album', 'rankings', 'reverse-search', 'history', 'offline', 'tavern', 'logs', 'licenses'].includes(
       kind ?? '',
     )
   ) {
@@ -28,7 +29,7 @@ export function DesktopBack({ location, navigate }: { location: string; navigate
           ? '/work/' + [parts[2], parts[3]].join('/')
           : kind === 'source'
             ? '/sites'
-            : kind === 'history' || kind === 'tavern'
+            : updates || kind === 'history' || kind === 'tavern'
               ? '/library'
               : kind === 'offline'
                 ? '/downloads'
@@ -88,9 +89,11 @@ export function DesktopScrollTop({ location = '' }: { location?: string }) {
       type="button"
       aria-label={t('回到顶部')}
       title={t('回到顶部')}
-      onClick={() =>
-        window.scrollTo({ top: 0, behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' })
-      }
+      onClick={() => {
+        // The floating button unmounts as we reach the start of the page.
+        document.getElementById('page-content')?.focus({ preventScroll: true });
+        window.scrollTo({ top: 0, behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
+      }}
     >
       {t('回到顶部')}
     </button>

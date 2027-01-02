@@ -34,8 +34,11 @@ export function importCookieHeader(manifest: PluginManifest, jar: CookieJar, tex
   if (!address) throw invalid('invalid cookie origin');
   const next = CookieJar.deserializeSync(jar.serializeSync()!);
   const names = new Set<string>();
-  for (const pair of text.trim().replace(/^cookie:/i,'').split(';')) {
-    const match = /^([!#$%&'*+.^_\x60|~0-9a-zA-Z-]+)=([\x21\x23-\x2b\x2d-\x3a\x3c-\x5b\x5d-\x7e]*)$/.exec(pair.trim());
+  // Exported Cookie headers often end in a separator. Skip empty segments as the native runtime does.
+  const pairs = text.trim().replace(/^cookie:/i,'').split(';').map(part => part.trim()).filter(Boolean);
+  if (!pairs.length) throw invalid('invalid Cookie header');
+  for (const pair of pairs) {
+    const match = /^([!#$%&'*+.^_\x60|~0-9a-zA-Z-]+)=([\x21\x23-\x2b\x2d-\x3a\x3c-\x5b\x5d-\x7e]*)$/.exec(pair);
     if (!match || names.has(match[1]!) || names.size >= 128) throw invalid('invalid Cookie header');
     names.add(match[1]!);
     next.setCookieSync(match[1] + '=' + match[2] + '; Secure; Path=/',address.href);
@@ -48,7 +51,13 @@ export function validateSourceSettings(manifest: PluginManifest, value: unknown)
   siteRequestHeaders(value as Record<string, unknown>);
   for (const [key, selected] of Object.entries(value)) {
     const declaration = manifest.settings?.find(item => item.key === key);
+    if (!declaration && manifest.network?.legacySetting===key && typeof selected==='string' &&
+        manifest.network.endpoints?.some(e=>e.origin==='https://'+selected)) continue;
     if (!declaration) throw invalid('unknown source setting');
+    if (key==='siteEndpointOrder' && manifest.network?.endpoints && selected!=='') {
+      if (typeof selected!=='string' || !/^[a-zA-Z0-9_-]{1,64}(,[a-zA-Z0-9_-]{1,64}){0,15}$/.test(selected))
+        throw invalid('invalid route order');
+    }
     const choices = declaration.values ?? declaration.options;
     const scalar = (item: unknown) => typeof item === 'string' && item.length <= 4096 && !/[\u0000-\u001f\u007f]/.test(item)
       || typeof item === 'number' && Number.isFinite(item) || typeof item === 'boolean';

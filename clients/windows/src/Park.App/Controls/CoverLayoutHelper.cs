@@ -21,7 +21,8 @@ public static class CoverLayoutHelper
     public static double DefaultAspect(string? mediaKind, string? category = null)
     {
         if (category is "shortvideo" or "aiDrama") return ShortVideoAspect;
-        if (category == "live" || mediaKind is "video" or "voice" or "article") return LandscapeAspect;
+        if (category == "live" || mediaKind is "video" or "article") return LandscapeAspect;
+        if (mediaKind is "voice" or "game") return 1;
         return PortraitAspect;
     }
 
@@ -58,11 +59,7 @@ public static class CoverLayoutHelper
         return DefaultAspect(item.MediaKind, string.IsNullOrEmpty(item.Category) ? fallbackCategory : item.Category);
     }
 
-    public static double TextScaleFactor()
-    {
-        try { return Math.Clamp(new UISettings().TextScaleFactor, 1.0, 1.5); }
-        catch { return 1.0; }
-    }
+    public static double TextScaleFactor() => ParkTheme.TextScaleFactor;
 
     public static int ComputeGridColumns(double availableWidth, double aspectRatio, int? fixedColumns = null)
     {
@@ -114,6 +111,17 @@ public static class CoverLayoutHelper
         return Math.Clamp(cardWidth, minW, maxW);
     }
 
+    public static double FitShelfWidth(double width, double aspect, double viewportHeight, string? kind, bool live)
+    {
+        if (viewportHeight <= 0 || AppSettings.Instance.GridColumns > 0) return width;
+        // Reserve the site header, card insets, and up to five lines below a game cover.
+        var scale = TextScaleFactor();
+        var caption = live ? 0 : kind switch { "game" => 112, "voice" or "novel" => 94, _ => 76 };
+        var height = viewportHeight - 88 - caption * scale;
+        var min = (aspect > 1 ? 156 : kind == "novel" ? 132 : 108) * scale;
+        return Math.Min(width, Math.Max(min, Math.Floor(height * aspect) + 12));
+    }
+
     public static double EstimatedShelfHeight(double cardWidth, double aspectRatio, bool isLive)
     {
         var coverHeight = Math.Round(cardWidth / Math.Clamp(aspectRatio, 0.5, 1.9));
@@ -121,12 +129,13 @@ public static class CoverLayoutHelper
         return coverHeight + textHeight;
     }
 
-    public static FrameworkElement BuildShelfSkeletonRow(double availableWidth, double aspectRatio, bool isLive)
+    public static FrameworkElement BuildShelfSkeletonRow(double availableWidth, double aspectRatio, bool isLive,
+        double? fittedWidth = null)
     {
         var c = ParkTheme.Current;
         var width = availableWidth > 160 ? availableWidth : 1120;
-        var cardWidth = ComputeShelfCardWidth(width, aspectRatio);
-        var coverHeight = Math.Round(cardWidth / Math.Clamp(aspectRatio, 0.5, 1.9));
+        var cardWidth = fittedWidth ?? ComputeShelfCardWidth(width, aspectRatio);
+        var coverHeight = Math.Round((cardWidth - 12) / Math.Clamp(aspectRatio, 0.5, 1.9));
         var count = Math.Clamp((int)Math.Ceiling(width / (cardWidth + 10)), 2, 8);
 
         var row = new StackPanel
@@ -226,10 +235,15 @@ public static class CoverLayoutHelper
         {
             gridView.DispatcherQueue.TryEnqueue(UpdateLayoutSizing);
         };
-        gridView.LayoutUpdated += (_, _) =>
+        void OnLayoutUpdated(object? sender, object e)
         {
-            if (gridView.ItemsPanelRoot is ItemsWrapGrid wrap && double.IsNaN(wrap.ItemWidth))
-                UpdateLayoutSizing();
-        };
+            if (gridView.ItemsPanelRoot is ItemsWrapGrid wrap)
+            {
+                if (double.IsNaN(wrap.ItemWidth)) UpdateLayoutSizing();
+                if (!double.IsNaN(wrap.ItemWidth)) gridView.LayoutUpdated -= OnLayoutUpdated;
+            }
+        }
+        gridView.LayoutUpdated += OnLayoutUpdated;
+        gridView.Unloaded += (_, _) => gridView.LayoutUpdated -= OnLayoutUpdated;
     }
 }

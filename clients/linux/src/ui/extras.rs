@@ -4,6 +4,8 @@ pub(super) fn detail(shell: Rc<Shell>, page: &Page, manifest: Rc<Value>, item: R
     let bar = row(8);
     let status = label("");
     status.set_selectable(true);
+    status.set_visible(false);
+    status.connect_label_notify(|lbl| lbl.set_visible(!lbl.text().is_empty()));
     let (s, p, out) = (shell.clone(), page.clone(), status.clone());
     let title = string(&item, "title");
     crate::media::attachments(
@@ -13,10 +15,12 @@ pub(super) fn detail(shell: Rc<Shell>, page: &Page, manifest: Rc<Value>, item: R
         string(&manifest, "key"),
         item.clone(),
     );
-    if manifest["capabilities"]["interaction"] == true {
+    if manifest["capabilities"]["interaction"] == true && item["interactionAvailable"] != false {
         let (s, site, id) = (shell.clone(), string(&manifest, "key"), string(&item, "id"));
-        bar.append(&button(&shell.tr("原站喜好"), move || {
-            let p = s.page(&s.tr("原站喜好"), false);
+        let label = if manifest["capabilities"]["favorites"] == true { "原站收藏" } else { "原站喜好" };
+        let heading = format!("{} · {} · {}", shell.tr(label), string(&manifest, "name"), title);
+        bar.append(&button(&shell.tr(label), move || {
+            let p = s.page(&heading, false);
             preferences(s.clone(), p, site.clone(), id.clone(), None);
         }));
     }
@@ -36,11 +40,16 @@ pub(super) fn detail(shell: Rc<Shell>, page: &Page, manifest: Rc<Value>, item: R
                 s.app.service.clone(),
             );
             p.scope.clone().run(
-                move |r| service.online_game(site, id, r).map_err(source_error),
+                {
+                    let site = site.clone();
+                    move |r| service.online_game(site, id, r).map_err(source_error)
+                },
                 move |game| match game {
                     Ok(game) => crate::browser::open_game(
                         &s.window,
                         &s.app.browser,
+                        s.app.clone(),
+                        site,
                         game,
                         &s.tr("在线游戏"),
                         &s.tr("加载失败"),
@@ -148,6 +157,39 @@ pub(super) fn detail(shell: Rc<Shell>, page: &Page, manifest: Rc<Value>, item: R
 }
 
 fn preferences(
+    shell: Rc<Shell>,
+    page: Page,
+    site: String,
+    id: String,
+    change: Option<park_ffi::SitePreference>,
+) {
+    use park_ffi::SitePreference;
+    let Some(change) = change else {
+        load_preferences(shell, page, site, id, None);
+        return;
+    };
+    let action = match &change {
+        SitePreference::Like { enabled } => shell.tr(if *enabled { "原站点赞" } else { "取消点赞" }),
+        SitePreference::Favorite { enabled } => shell.tr(if *enabled { "原站收藏" } else { "取消原站收藏" }),
+        SitePreference::FavoriteIn { .. } => shell.tr("原站收藏"),
+        SitePreference::Rating { stars } => format!("{} · {}", shell.tr("原站评分"), stars),
+    };
+    let token = page.scope.token();
+    glib::spawn_future_local(async move {
+        let dialog = gtk::AlertDialog::builder()
+            .message(action)
+            .detail(format!("{}\n{}", page.title, shell.tr("使用当前登录账号，保存到原站用于表达喜好")))
+            .buttons([shell.tr("取消"), shell.tr("确定")])
+            .cancel_button(0)
+            .default_button(0)
+            .build();
+        if dialog.choose_future(Some(&shell.window)).await == Ok(1) && page.scope.current(&token) {
+            load_preferences(shell, page, site, id, Some(change));
+        }
+    });
+}
+
+fn load_preferences(
     shell: Rc<Shell>,
     page: Page,
     site: String,
@@ -301,7 +343,10 @@ fn game(shell: Rc<Shell>, source: String, id: String, title: String) {
             };
             let entries = parse(&offers.entries()).unwrap_or(Value::Null);
             if rows(&entries).is_empty() {
-                page.body.append(&label(&shell.tr("暂无游戏资源")));
+                page.body.append(&crate::ui::page_message(
+                    "folder-symbolic",
+                    &shell.tr("暂无游戏资源"),
+                ));
             }
             for entry in rows(&entries) {
                 for name in ["title", "version", "size", "notes"] {
@@ -355,7 +400,7 @@ fn game(shell: Rc<Shell>, source: String, id: String, title: String) {
                             if let Some(text) = &reply {
                                 let ask = gtk::AlertDialog::builder()
                                     .message(s.tr("回复解锁并获取链接"))
-                                    .detail(text)
+                                    .detail(format!("{}\n{}", s.tr("将用你的账号在原站公开发送这条回复。"), text))
                                     .buttons([s.tr("取消"), s.tr("回复解锁并获取链接")])
                                     .default_button(0)
                                     .cancel_button(0)
@@ -369,7 +414,7 @@ fn game(shell: Rc<Shell>, source: String, id: String, title: String) {
                                 choice.set_sensitive(true);
                                 return;
                             }
-                            loading(&output, &s.app);
+                            inline_loading(&output, &s.app);
                             let (res, channel) = (key[2].clone(), key[3].clone());
                             let req = token.clone();
                             let result = gio::spawn_blocking(move || {

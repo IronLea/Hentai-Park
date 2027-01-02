@@ -73,33 +73,66 @@ fn archive_folder(
     Ok(archive)
 }
 
-pub(super) fn controls(shell: Rc<Shell>, page: Page) {
-    let line = row(6);
+pub(crate) fn download_imports(
+    window: &gtk::ApplicationWindow,
+    app: &Rc<App>,
+    body: &gtk::Box,
+) -> gtk::Box {
+    let lifetime = Scope::default();
+    let toolbar = imports(window, app, body, &lifetime, false);
+    body.connect_unmap(move |_| lifetime.cancel());
+    toolbar
+}
+
+fn imports(
+    window: &gtk::ApplicationWindow,
+    app: &Rc<App>,
+    body: &gtk::Box,
+    lifetime: &Scope,
+    grouped: bool,
+) -> gtk::Box {
+    let line = if grouped { action_group() } else { row(6) };
     let status = label("");
+    status.set_visible(false);
     for folder in [false, true] {
         let key = if folder {
             "添加文件夹"
         } else {
             "导入本地漫画"
         };
-        let (s, p, msg) = (shell.clone(), page.clone(), status.clone());
-        line.append(&button(&shell.tr(key), move || {
+        let (s, scope, msg) = (app.clone(), lifetime.clone(), status.clone());
+        let owner = window.downgrade();
+        let import = button(&app.tr(key), move || {
+            let Some(parent) = owner.upgrade() else {
+                return;
+            };
             let dlg = gtk::FileDialog::builder()
                 .title(s.tr(key))
                 .modal(true)
                 .build();
-            let (s, p, msg) = (s.clone(), p.clone(), msg.clone());
-            let token = p.scope.token();
+            if !folder {
+                let archives = gtk::FileFilter::new();
+                archives.set_name(Some(&s.tr("导入 CBZ / ZIP")));
+                for suffix in ["cbz", "zip"] {
+                    archives.add_suffix(suffix);
+                }
+                let filters = gio::ListStore::new::<gtk::FileFilter>();
+                filters.append(&archives);
+                dlg.set_filters(Some(&filters));
+                dlg.set_default_filter(Some(&archives));
+            }
+            let (s, scope, msg) = (s.clone(), scope.clone(), msg.clone());
+            let token = scope.token();
             glib::spawn_future_local(async move {
                 let file = if folder {
-                    dlg.select_folder_future(Some(&s.window)).await
+                    dlg.select_folder_future(Some(&parent)).await
                 } else {
-                    dlg.open_future(Some(&s.window)).await
+                    dlg.open_future(Some(&parent)).await
                 };
                 let Some(path) = file.ok().and_then(|file| file.path()) else {
                     return;
                 };
-                if !p.scope.current(&token) {
+                if !scope.current(&token) {
                     return;
                 }
                 let Some(name) = path.file_name().and_then(|n| n.to_str()).map(str::to_owned)
@@ -108,18 +141,15 @@ pub(super) fn controls(shell: Rc<Shell>, page: Page) {
                 };
                 let stopped = Arc::new(AtomicBool::new(false));
                 let signal = stopped.clone();
-                let handler = p
-                    .body
-                    .connect_unmap(move |_| signal.store(true, Ordering::Relaxed));
+                let handler = msg.connect_unmap(move |_| signal.store(true, Ordering::Relaxed));
                 let dir = s
-                    .app
                     .pref("downloadDirectory")
                     .as_str()
                     .filter(|v| !v.is_empty())
                     .map(std::path::PathBuf::from)
-                    .unwrap_or_else(|| s.app.data.join("downloads"));
-                let (store, cache, chapter) =
-                    (s.app.store.clone(), s.app.cache.clone(), s.tr("章节"));
+                    .unwrap_or_else(|| s.data.join("downloads"));
+                let (store, cache, chapter) = (s.store.clone(), s.cache.clone(), s.tr("章节"));
+                msg.set_visible(true);
                 msg.set_text(&s.tr("加载中…"));
                 let result = gio::spawn_blocking({
                     let r = token.clone();
@@ -143,8 +173,9 @@ pub(super) fn controls(shell: Rc<Shell>, page: Page) {
                     }
                 })
                 .await;
-                p.body.disconnect(handler);
-                if p.scope.current(&token) {
+                if matches!(result,Ok(Ok(_))) {crate::media::downloads_changed();}
+                msg.disconnect(handler);
+                if scope.current(&token) {
                     msg.set_text(&s.tr(match result {
                         Ok(Ok(_)) => "完成",
                         Ok(Err(e)) => e,
@@ -152,14 +183,31 @@ pub(super) fn controls(shell: Rc<Shell>, page: Page) {
                     }));
                 }
             });
-        }));
+        });
+        if grouped {
+            let icon = if folder {
+                "folder-new-symbolic"
+            } else {
+                "document-open-symbolic"
+            };
+            append_action(&line, &import, icon);
+        } else {
+            if !folder {
+                import.add_css_class("suggested-action");
+            }
+            line.append(&import);
+        }
     }
+    body.append(&line);
+    body.append(&status);
+    line
+}
+
+pub(super) fn controls(shell: Rc<Shell>, page: Page, body: &gtk::Box) {
+    let line = imports(&shell.window, &shell.app, body, &page.scope, true);
     let (s, p) = (shell.clone(), page.clone());
-    line.append(&button(&shell.tr("导出"), move || {
-        export(s.clone(), p.clone())
-    }));
-    page.body.append(&line);
-    page.body.append(&status);
+    let action = button(&shell.tr("导出"), move || export(s.clone(), p.clone()));
+    append_action(&line, &action, "document-save-symbolic");
 }
 
 fn export(shell: Rc<Shell>, _: Page) {
@@ -219,7 +267,7 @@ fn export(shell: Rc<Shell>, _: Page) {
                                             locale,
                                             r,
                                         )
-                                        .map_err(|_| "操作失败，请重试")
+                                        .map_err(crate::media::comic_export_error)
                                 },
                                 move |res| {
                                     p.body.append(&label(&s.tr(res.err().unwrap_or("完成"))))
@@ -229,7 +277,10 @@ fn export(shell: Rc<Shell>, _: Page) {
                     }));
             }
             if count == 0 {
-                page.body.append(&label(&shell.tr("暂无内容")));
+                page.body.append(&crate::ui::page_message(
+                    "folder-symbolic",
+                    &shell.tr("暂无内容"),
+                ));
             }
         },
     );

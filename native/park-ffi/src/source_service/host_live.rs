@@ -17,8 +17,10 @@ pub fn host_live_lines(
     manifest: String,
     entries: String,
     cache_directory: String,
-    proxy: String,
+    proxy: Box<dyn crate::SystemProxyResolver>,
     system_roots: Vec<Vec<u8>>,
+    site_dns_fallback: bool,
+    browser: Box<dyn SourceBrowser>,
     request: Arc<Request>,
 ) -> Result<Arc<HostLiveGrant>> {
     if key.work_id.is_empty() || key.chapter_id != "_" {
@@ -31,6 +33,8 @@ pub fn host_live_lines(
         cache_directory,
         proxy,
         system_roots,
+        site_dns_fallback,
+        browser,
         None,
         true,
         &request,
@@ -44,6 +48,9 @@ pub fn host_live_lines(
 
 #[uniffi::export]
 impl HostLiveGrant {
+    pub fn host_options(&self) -> Vec<HostVideoLine> {
+        self.lines.host_options()
+    }
     pub fn options(&self) -> Vec<VideoLine> {
         self.lines.options()
     }

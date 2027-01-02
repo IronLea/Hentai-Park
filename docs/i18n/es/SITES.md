@@ -8,6 +8,8 @@
 
 La lectura, reproducción, comentarios, suscripciones y descargas dependen de cada sitio. Consulta las opciones disponibles en la app. Las actualizaciones de sitios pueden exigir actualizar la app.
 
+Las actualizaciones incompatibles se muestran por separado y se excluyen de Actualizar todo. Si la aplicación es antigua, se indica la versión mínima y se pueden buscar actualizaciones de software. Los complementos instalados que pierden la compatibilidad se pausan y conservan sus ajustes y datos de inicio de sesión.
+
 La comprobación de actualizaciones pide confirmación para eliminar plugins oficiales retirados, sus ajustes, sesiones y archivos guardados. Se conserva el contenido descargado y no se afectan los plugins personales.
 
 Activa **Recordar filtros** y aplica la selección para recuperarla al volver a la misma búsqueda de sitio o sección. El intervalo incluye ambos días y solo muestra obras con fecha reconocible. itch.io permite filtrar por autor y género. KUN Galgame permite filtrar por plataforma e idioma del recurso. E-Hentai permite filtrar por una puntuación mínima de 0 a 5 estrellas.
@@ -16,11 +18,17 @@ En la ficha de una obra de E-Hentai, nhentai, JM o WNACG, pulsa **Seleccionar et
 
 En Categorías de JM puedes combinar varias etiquetas y ordenar los resultados. Las etiquetas normales se buscan en el campo de etiquetas. Al añadir una palabra popular o una categoría especial se busca en todos los campos, incluidos el título y el autor.
 
-En Apple, inicia sesión en E-Hentai y abre Favoritos del sitio en la biblioteca para explorar carpetas. Elige la carpeta en las interacciones de la obra. Los favoritos locales se guardan por separado.
+En Android, puedes expandir o contraer las etiquetas originales de un artículo de MRDS. Toca una etiqueta para ver artículos relacionados o mantenla pulsada para copiarla, traducirla, suscribirte a sus actualizaciones o bloquearla. Los comentarios y las respuestas son de solo lectura.
+
+En dispositivos Apple, inicia sesión y abre los favoritos del sitio en la biblioteca para consultar los favoritos de E-Hentai, JM y PicACG. E-Hentai y JM permiten filtrar por carpeta. PicACG muestra primero las obras añadidas más recientemente. JM permite guardar obras en la ubicación predeterminada o en una carpeta personalizada existente. Los favoritos locales se guardan por separado. Para volver a iniciar sesión automáticamente cuando caduque la sesión de JM, activa esta opción en los ajustes del sitio y vuelve a iniciar sesión. El usuario y la contraseña se guardan en este dispositivo y se borran al cerrar sesión.
 
 En los ajustes del sitio puedes definir el User-Agent y las cabeceras de las solicitudes HTTPS que el complemento envía al sitio. Introduce las cabeceras como objeto JSON, por ejemplo `{"Accept-Language":"es"}`. Para importar cookies, introduce `name=value; theme=dark`. Al guardar, se combinan con las del dominio de la página de inicio (o del origen declarado si la página de inicio es externa) y se actualizan las del mismo nombre y ruta raíz (`/`). Las copias con cuentas de sitios o cookies requieren cifrado.
 
 Al iniciar sesión manualmente en PicACG (哔咔漫画), la aplicación conserva el token y descarta la contraseña. Cuando caduque el token, vuelve a iniciar sesión. Solo si activas la cuenta administrada se guardarán cifradas las credenciales de acceso automático.
+
+## Prioridad de dominios y diagnóstico de sitios
+
+Guarda la prioridad de los dominios en los ajustes del sitio o restaura el orden inicial. Para uno o varios sitios activos, una sola acción mide el tiempo de respuesta y comprueba las páginas compatibles en todos los dominios declarados. Puedes cancelar la prueba o repetirla en los sitios con errores. La prueba completa consume más datos. Web usa la red del servidor. Obtener una URL no confirma la reproducción. Las pruebas no cambian el orden, desactivan sitios ni suben imágenes automáticamente.
 
 ## Sitios compatibles
 
@@ -43,6 +51,24 @@ Al iniciar sesión manualmente en PicACG (哔咔漫画), la aplicación conserva
 | Taberna | Chub AI · Character Tavern · RisuRealm |
 | Recursos de juegos | KUN Galgame · GalgameX · 次元茶馆 · Juegos Shuishi |
 | Juegos en línea | itch.io · Gamcore |
+
+Abre Pixiv en Comunidades de creadores y elige Novelas, o selecciona Novelas en el filtro Tipo de obra. En Web, macOS, Linux y Windows, pega el enlace de una novela en el buscador de Pixiv para abrir su ficha. Los favoritos y el progreso se guardan por obra. En la ficha puedes abrir la entrega anterior o siguiente si está disponible. El lector muestra texto sin formato. Consulta las ilustraciones en el original. Se aplican la misma sesión y los permisos de Pixiv.
+
+En Web, macOS, Linux y Windows, selecciona Autor en Pixiv para buscar por autor. Para buscar por apodo debes iniciar sesión en Pixiv. Puedes usar un UID numérico o pegar un enlace a un perfil público sin iniciar sesión. Pulsa el nombre del autor en la ficha de una obra para abrir la pestaña correspondiente y explorar por páginas sus ilustraciones, mangas y novelas. En instalaciones existentes, revisa la actualización de Pixiv en Sitios.
+
+Rule34Video muestra primero los vídeos mejor valorados. También puedes ver los más recientes, los más populares o explorar por categoría.
+
+CamwhoresBay incluye novedades, más vistos, mejor valorados, categorías, etiquetas y listas. Los rankings abarcan hoy, esta semana, este mes o todo el historial.
+
+MissAV muestra recomendaciones en la primera página y después la clasificación mensual. Hay secciones de subtítulos en chino y filtraciones sin censura. Si fallan las recomendaciones, se buscan obras de la misma serie o del mismo intérprete.
+
+En las búsquedas y categorías de Hanime1 se pueden combinar etiquetas y filtrar por fecha y duración. Iwara ofrece novedades, tendencias, clasificación por edades y suscripciones al iniciar sesión. El filtro usa la clasificación del sitio y puede reducir los resultados por página.
+
+Eporner y Rule34Video permiten ordenar por duración. Pornhub y PornPics ofrecen rankings por período, XVideos muestra novedades y EroASMR ofrece un top 100. Book18 ordena por visitas o me gusta. Gamcore incluye novedades y rankings por período. El ranking HTML5 de itch.io también incluye juegos para todos los públicos.
+
+Los dramas cortos de 91, Huangdou y Huangguo usan primero el sitio principal y prueban sitios alternativos ante ciertos errores de red.
+
+SpankBang muestra primero los vídeos en tendencia. Si el sitio deniega el acceso a las recomendaciones en tu red, puedes probar las tendencias, el directorio de etiquetas o la búsqueda por separado.
 
 xHamster y las grabaciones de KoreanBJ.club usan primero el reproductor nativo. Para formatos exclusivos del sitio, la aplicación abre la página de reproducción. La reproducción web no permite descargas en la aplicación.
 
@@ -79,7 +105,7 @@ La imagen elegida solo se sube al servicio cuando inicias la búsqueda. Los resu
 | --- | --- |
 | JavBus · JavDB | Información de obras, vistas previas, magnets |
 
-Usa Buscar información de obras en una categoría para acceder a sus proveedores de rankings de mercado y a sitios adicionales como JavBus y JavDB. Los proveedores de información comercial ofrecen búsqueda, filtros y detalles en la aplicación. Las obras conservan su sitio de origen; las búsquedas en catálogos públicos pueden ser más lentas. Los detalles del ranking priorizan la fuente original y permiten elegir otra. La búsqueda admite todos los sitios, el preferido de la categoría o uno concreto. Los detalles JAV permiten copiar el código y copiar o abrir magnets. Elige los sitios de detalles y búsqueda en la configuración del ranking, arriba a la derecha, separada de los filtros de contenido. La búsqueda y los detalles en FC2 pueden requerir iniciar sesión.
+Usa Buscar información de obras en una categoría para acceder a sus proveedores de rankings de mercado y a sitios adicionales como JavBus y JavDB. Los proveedores de información comercial ofrecen búsqueda, filtros y detalles en la aplicación. Las obras conservan su sitio de origen; las búsquedas en catálogos públicos pueden ser más lentas. Los detalles del ranking priorizan la fuente original y permiten elegir otra. La búsqueda admite todos los sitios, el preferido de la categoría o uno concreto. Los detalles JAV permiten copiar el código y copiar o abrir magnets. Elige los sitios de detalles y búsqueda en la configuración del ranking, arriba a la derecha, separada de los filtros de contenido. La búsqueda y los detalles en FC2 pueden requerir iniciar sesión. El formulario de búsqueda público de FC2 ya no ofrece un filtro por tipo.
 
 Solo se muestran datos proporcionados por la fuente; puede no haber imágenes o magnets. Los magnets requieren una app externa compatible; esta app no descarga el contenido torrent. JavBus puede requerir VPN o proxy y verificación regional de edad dentro de la app.
 

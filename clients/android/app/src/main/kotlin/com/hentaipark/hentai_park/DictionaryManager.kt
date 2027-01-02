@@ -31,7 +31,7 @@ internal object DictionaryRepository {
     var revision by mutableIntStateOf(0)
         private set
     suspend fun index(context: Context, prefs: ReaderPreferences): DictionaryIndex {
-        val index = sourceCall(context,prefs.proxy) { service, request -> service.officialDictionaries(request) }
+        val index = sourceCall(context) { service, request -> service.officialDictionaries(request) }
         try {
             versions = JSONArray(index.packages()).objects().associate {
                 (it.getString("source") to it.getString("locale")) to it.getString("version")
@@ -41,7 +41,7 @@ internal object DictionaryRepository {
     }
     suspend fun install(context: Context, prefs: ReaderPreferences, site: String, locale: String, index: DictionaryIndex?) {
         val bytes = index?.let {
-            sourceCall(context,prefs.proxy) { service, request -> service.officialDictionary(it,site,locale,request) }
+            sourceCall(context) { service, request -> service.officialDictionary(it,site,locale,request) }
         }
         withContext(Dispatchers.IO) { Dictionaries.install(context,prefs.store,site,locale,bytes) }
         revision++
@@ -188,13 +188,12 @@ internal fun DictionaryManager(prefs: ReaderPreferences, initial: String? = null
             catch (_: Exception) { message = prefs.tr("加载失败") }
         }
     }
-    ModalBottomSheet(onDismissRequest = { if (!busy) close() },
-        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
+    AdaptiveSheet(onDismiss = { if (!busy) close() }, prefs = prefs) {
         Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text(prefs.tr("翻译包管理"), style = MaterialTheme.typography.titleLarge,
                 fontFamily = androidx.compose.ui.text.font.FontFamily.Serif)
-            Button(enabled = !busy && targets.isNotEmpty() && !allInstalled, onClick = { operate {
+            ParkButton(enabled = !busy && targets.isNotEmpty() && !allInstalled, onClick = { operate {
                 val failures = mutableListOf<String>()
                 var done = 0
                 val index = try { DictionaryRepository.index(context,prefs) }
@@ -217,7 +216,7 @@ internal fun DictionaryManager(prefs: ReaderPreferences, initial: String? = null
             if (site != null) {
                 val displayName by produceState(names[site] ?: site,site,names) {
                     value = names[site] ?: site
-                    try { value = org.json.JSONObject(sourceCall(context,prefs.proxy) { service, request ->
+                    try { value = org.json.JSONObject(sourceCall(context) { service, request ->
                         service.pluginDescription(site,request)
                     }).optString("name",value) }
                     catch (e: CancellationException) { throw e } catch (_: Exception) { /* 未安装的站点使用内置名称。 */ }
@@ -230,14 +229,14 @@ internal fun DictionaryManager(prefs: ReaderPreferences, initial: String? = null
                     Text(listOf("name","license","scope").map { field -> it.optString(field) }
                         .filter(String::isNotBlank).joinToString(" · "),style = MaterialTheme.typography.bodySmall)
                 }
-                if (key in bundled) Button(enabled = !busy && !installed,onClick = { operate {
+                if (key in bundled) ParkButton(enabled = !busy && !installed,onClick = { operate {
                     DictionaryRepository.install(context,prefs,site,locale,null); prefs.tr("翻译包已安装")
                 } }) { Text(prefs.tr(if (installed) "翻译包已安装" else "安装内置词包")) }
-                if (key in versions) OutlinedButton(enabled = !busy && update,onClick = { operate {
+                if (key in versions) ParkSecondaryButton(enabled = !busy && update,onClick = { operate {
                     DictionaryRepository.index(context,prefs).use { DictionaryRepository.install(context,prefs,site,locale,it) }
                     prefs.tr("翻译包已安装")
                 } }) { Text(prefs.tr(if (update) "从官方仓库下载更新" else "翻译包已安装")) }
-                if (installed) OutlinedButton(enabled = !busy,onClick = { confirming = true }) { Text(prefs.tr("移除词库")) }
+                if (installed) ParkSecondaryButton(enabled = !busy,onClick = { confirming = true }) { Text(prefs.tr("移除词库")) }
             } else if (inventory != null) Text(prefs.tr("暂无可用词包，可使用内容翻译"))
             if (busy || inventory == null) LinearProgressIndicator(Modifier.fillMaxWidth())
             if (progress.isNotEmpty()) Text(progress)

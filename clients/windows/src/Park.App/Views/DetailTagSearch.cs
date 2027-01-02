@@ -9,7 +9,45 @@ namespace Park.App.Views;
 
 internal static class DetailTagSearch
 {
-    public static Button? Create(WorkDetail detail,Action<string,string,System.Text.Json.Nodes.JsonObject?> search,IReadOnlyDictionary<(string,string),string> labels)
+    public static Button Chip(string label, int? count = null, Action? click = null)
+    {
+        var text = new TextBlock
+        {
+            FontFamily = ParkTheme.SansFont,
+            FontSize = 12.5,
+            TextWrapping = TextWrapping.Wrap,
+        };
+        text.Inlines.Add(new Microsoft.UI.Xaml.Documents.Run { Text = label });
+        if (count.HasValue)
+            text.Inlines.Add(new Microsoft.UI.Xaml.Documents.Run { Text = "  " + count.Value.ToString("N0"),
+                Foreground = ParkTheme.Current.OnSurfaceVariant, FontSize = 11 });
+        var button = new Button
+        {
+            Style = ParkTheme.SharedStyle("ParkChipButtonStyle"),
+            Content = text,
+        };
+        if (click is not null) button.Click += (_, _) => click();
+        return button;
+    }
+
+    public static FlowWrapPanel AddGroup(TagGroupsPanel list, string title)
+    {
+        var label = new TextBlock
+        {
+            Text = title,
+            FontFamily = ParkTheme.SansFont,
+            FontSize = 12.5,
+            Foreground = ParkTheme.Current.OnSurfaceVariant,
+            Margin = new Thickness(0, 4, 8, 0),
+            TextWrapping = TextWrapping.Wrap,
+        };
+        var tags = new FlowWrapPanel { HorizontalSpacing = 4, VerticalSpacing = 4 };
+        return list.AddGroup(label, tags);
+    }
+
+    public static TagGroupsPanel Groups() => new() { RowSpacing = 4 };
+
+    public static Button? Create(WorkDetail detail,Action<string,string,System.Text.Json.Nodes.JsonObject?> search,IReadOnlyDictionary<(string,string),string> labels, Func<string, string> translate)
     {
         TagSearchSelection Selection()=>new(detail.TagGroups,detail.Item.RawJson);
         if(!Selection().Available)return null;
@@ -20,27 +58,42 @@ internal static class DetailTagSearch
             button.IsEnabled=false;
             try {
                 var model=Selection();
-                var dialog=new ContentDialog {XamlRoot=button.XamlRoot,Title=L.Tr("多选标签"),CloseButtonText=L.Tr("取消"),
-                    PrimaryButtonText=L.Tr("搜索"),IsPrimaryButtonEnabled=false,DefaultButton=ContentDialogButton.Close};
-                var list=new StackPanel{Spacing=4};var choices=new List<(CheckBox Box,string Term)>();
+                var dialog = ParkKit.CreateDialog(button.XamlRoot, L.Tr("多选标签"), new StackPanel(),
+                    primary: L.Tr("搜索"), close: L.Tr("取消"), defaultButton: ContentDialogButton.Close);
+                dialog.IsPrimaryButtonEnabled = false;
+                var list = Groups();
+                var choices = new List<(Button Box, string Term)>();
                 bool closed=false;
+                var colors = ParkTheme.Current;
                 void Refresh(){
-                    foreach(var choice in choices)choice.Box.IsEnabled=model.CanToggle(choice.Term);
+                    foreach (var choice in choices)
+                    {
+                        var active = model.IsSelected(choice.Term);
+                        choice.Box.IsEnabled = model.CanToggle(choice.Term);
+                        choice.Box.Background = active ? colors.SecondaryContainer : colors.ContainerHighest;
+                        choice.Box.BorderBrush = active ? colors.Primary : colors.OutlineVariant;
+                        choice.Box.BorderThickness = new Thickness(1);
+                        if (choice.Box.Content is TextBlock tb)
+                        {
+                            tb.Foreground = active ? colors.OnSecondaryContainer : colors.OnSurface;
+                        }
+                    }
                     dialog.IsPrimaryButtonEnabled=model.Count>=2;
                     dialog.PrimaryButtonText=L.Tr("搜索（{count}）",new Dictionary<string,object?>{{"count",model.Count}});
                 }
-                var namespaces=detail.TagGroups.SelectMany(g=>g.Tags.Where(t=>t.SearchTerm!=null).Select(t=>(t,g.Namespace)))
-                    .GroupBy(x=>x.t.SearchTerm!,StringComparer.Ordinal).ToDictionary(g=>g.Key,g=>g.First().Namespace,StringComparer.Ordinal);
-                foreach(var tag in model.Candidates){
-                    string term=tag.SearchTerm!;
-                    var box=new CheckBox{Content=labels.GetValueOrDefault((namespaces[term],tag.Name))??tag.Name};
-                    void Changed(object sender,RoutedEventArgs args){
-                        if(closed||model.IsSelected(term)==(box.IsChecked==true))return;
-                        if(!model.Toggle(term))box.IsChecked=model.IsSelected(term);
-                        Refresh();
+                foreach (var group in detail.TagGroups)
+                {
+                    FlowWrapPanel? wrap = null;
+                    foreach (var tag in group.Tags)
+                    {
+                        if (tag.SearchTerm is not {Length: >0} term) continue;
+                        wrap ??= AddGroup(list, translate(group.Label));
+                        var local = labels.GetValueOrDefault((group.Namespace, tag.Name));
+                        var box = Chip(local ?? tag.Name, click: () => { if (!closed && model.Toggle(term)) Refresh(); });
+                        wrap.Children.Add(box);
+                        DiscoveryTitles.Shared.BindTag((TextBlock)box.Content, tag.Name, group.Namespace, local);
+                        choices.Add((box, term));
                     }
-                    box.Checked+=Changed;box.Unchecked+=Changed;
-                    list.Children.Add(box);choices.Add((box,term));
                 }
                 Refresh();dialog.Content=new ScrollViewer{Content=list,MaxHeight=420};
                 void Unload(object sender,RoutedEventArgs e){closed=true;dialog.Hide();}

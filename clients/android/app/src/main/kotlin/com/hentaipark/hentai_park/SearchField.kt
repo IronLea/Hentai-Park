@@ -16,7 +16,11 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.contentDescription
@@ -31,7 +35,10 @@ import kotlinx.coroutines.sync.withPermit
 import org.json.JSONArray
 import org.json.JSONObject
 import uniffi.park_ffi.BrowseMethod
+import uniffi.park_ffi.BrowseResult
+import uniffi.park_ffi.Request
 import uniffi.park_ffi.SearchDictionary
+import uniffi.park_ffi.SourceService
 import java.io.File
 
 internal data class SuggestionSite(val key: String, val name: String)
@@ -123,6 +130,16 @@ internal object Dictionaries {
         dictionary(context,site,locale,false)?.translation(name,namespace)
 
     @Synchronized
+    fun choiceTranslations(context: Context, site: String, locale: String, names: List<String>, namespace: String): Map<String, String> {
+        val pack = dictionary(context, site, locale, false) ?: return emptyMap()
+        val terms = names.map { uniffi.park_ffi.DictionaryTerm(it, namespace) }
+        val translations = pack.translations(terms)
+        return buildMap {
+            translations.forEachIndexed { index, text -> if (text != null) put(names[index], text) }
+        }
+    }
+
+    @Synchronized
     fun suggestions(context: Context, site: String, language: String, term: String): JSONArray {
         for(locale in listOf(language,"zh-Hans").distinct()) {
             val found = dictionary(context,site,locale,true)?.suggestions(term)?.let(::JSONArray)
@@ -132,10 +149,14 @@ internal object Dictionaries {
     }
 }
 
+// Input and adjacent controls can be independent lazy-list children; apply the same outer bounds to each.
+internal fun Modifier.searchColumn() = fillMaxWidth().wrapContentWidth().widthIn(max = 720.dp).fillMaxWidth()
+
 @Composable
 internal fun SearchField(
     value: TextFieldValue, change: (TextFieldValue) -> Unit, sites: List<SuggestionSite>,
     prefs: ReaderPreferences, showSource: Boolean, focusOnEntry: FocusRequester?=null,
+    reader: ManualSiteReader? = null,
     label: String = "搜索", translatedHint: String? = null,
     multilingualSearch: ((List<String>) -> Unit)? = null,
     submit: (String, String?) -> Unit,
@@ -156,18 +177,21 @@ internal fun SearchField(
         for (site in sites) launch {
             try {
                 val found = concurrent.withPermit {
-                    sourceCall(context, prefs.proxy) { service, request ->
+                    suspend fun readSuggestions(load: (SourceService, Request) -> BrowseResult): String {
+                        return if (reader != null) reader.read(context, load)
+                        else sourceCall(context) { service, request -> load(service, request) }.content.orEmpty()
+                    }
+                    val raw = readSuggestions { service, request ->
                         val dictionary = Dictionaries.suggestions(context, site.key, prefs.copy.locale(), keyword)
                         val args = JSONArray().put(keyword).put(JSONObject().put("dictionary", dictionary))
-                        val response = service.browse(site.key, BrowseMethod.SEARCH_SUGGESTIONS, args.toString(), request)
-                        response.confirmation?.close()
-                        response.content?.let { JSONArray(it).objects() }.orEmpty().mapNotNull { row ->
-                            val word = (row.opt("keyword") as? String)?.takeIf(String::isNotBlank) ?: return@mapNotNull null
-                            val subtitle = listOf(if (showSource) site.name else "", row.optString("subtitle"))
-                                .filter(String::isNotBlank).joinToString(" · ")
-                            Suggestion(site.key, word, row.optString("label", word), subtitle)
-                        }.distinctBy { it.keyword }.take(20)
+                        service.browse(site.key, BrowseMethod.SEARCH_SUGGESTIONS, args.toString(), request)
                     }
+                    JSONArray(raw).objects().mapNotNull { row ->
+                        val word = (row.opt("keyword") as? String)?.takeIf(String::isNotBlank) ?: return@mapNotNull null
+                        val subtitle = listOf(if (showSource) site.name else "", row.optString("subtitle"))
+                            .filter(String::isNotBlank).joinToString(" · ")
+                        Suggestion(site.key, word, row.optString("label", word), subtitle)
+                    }.distinctBy { it.keyword }.take(20)
                 }
                 ensureActive()
                 results[site.key] = found
@@ -182,8 +206,24 @@ internal fun SearchField(
         submit(keyword, site)
     }
     val colors = MaterialTheme.colorScheme
+    fun pasteKeyword() {
+        try {
+            val clip = context.getSystemService(android.content.ClipboardManager::class.java).primaryClip
+            val word = clip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.text?.toString()?.trim().orEmpty()
+            if (word.isEmpty()) clipboardError = "剪贴板没有可粘贴的文字"
+            else {
+                change(TextFieldValue(word, androidx.compose.ui.text.TextRange(word.length)))
+                search(word, null)
+            }
+        } catch (_: SecurityException) {
+            clipboardError = "无法读取剪贴板，请重试或使用系统粘贴菜单"
+        }
+    }
     val hintText = translatedHint ?: prefs.tr(label)
-    ParkSearchSurface(focused, Modifier.fillMaxWidth().padding(horizontal = ParkGap.page, vertical = 4.dp)) {
+    var inputBottom by remember { mutableIntStateOf(0) }
+    ParkSearchSurface(focused, Modifier.searchColumn().onGloballyPositioned {
+        inputBottom = it.positionInWindow().y.toInt() + it.size.height
+    }.pageSearchPadding()) {
         BasicTextField(
             value = value,
             onValueChange = { clipboardError = null; change(it) },
@@ -191,7 +231,7 @@ internal fun SearchField(
             textStyle = MaterialTheme.typography.bodyMedium.copy(color = colors.onSurface),
             cursorBrush = SolidColor(colors.primary),
             modifier = Modifier
-                .weight(1f)
+                .weight(1f).heightIn(min = 48.dp)
                 .semantics { if (value.text.isNotEmpty()) contentDescription = hintText }
                 .then(focusOnEntry?.let { Modifier.focusRequester(it) } ?: Modifier)
                 .onFocusChanged { focused = it.isFocused },
@@ -205,35 +245,25 @@ internal fun SearchField(
                         text = hintText,
                         style = MaterialTheme.typography.bodyMedium,
                         color = colors.onSurfaceVariant,
-                        maxLines = if (showSource) 2 else 1,
+                        maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                     )
                     field()
                 }
             },
         )
-        if (showSource && value.text.isEmpty()) {
-            IconButton(
-                onClick = {
-                    try {
-                        val clip = context.getSystemService(android.content.ClipboardManager::class.java).primaryClip
-                        val word = clip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.text?.toString()?.trim().orEmpty()
-                        if (word.isEmpty()) clipboardError = "剪贴板没有可粘贴的文字"
-                        else {
-                            change(TextFieldValue(word, androidx.compose.ui.text.TextRange(word.length)))
-                            search(word, null)
-                        }
-                    } catch (_: SecurityException) {
-                        clipboardError = "无法读取剪贴板，请重试或使用系统粘贴菜单"
-                    }
-                },
-            ) {
-                Icon(painterResource(R.drawable.paste_action), prefs.tr("粘贴"),
-                    Modifier.size(20.dp), tint = colors.onSurfaceVariant)
-            }
-        } else if (value.text.isNotEmpty()) {
+        if (value.text.isNotEmpty()) {
             IconButton(onClick = { change(TextFieldValue()); clipboardError = null }) {
                 Icon(painterResource(R.drawable.close_action), prefs.tr("清空"), Modifier.size(18.dp))
+            }
+        } else if (showSource) {
+            IconButton(onClick = ::pasteKeyword) {
+                Icon(
+                    painterResource(R.drawable.paste_action),
+                    prefs.tr("粘贴"),
+                    Modifier.size(20.dp),
+                    tint = colors.onSurfaceVariant,
+                )
             }
         }
         if (multilingualSearch != null) {
@@ -256,7 +286,7 @@ internal fun SearchField(
     clipboardError?.let {
         Text(
             text = prefs.tr(it),
-            modifier = Modifier.padding(horizontal = ParkGap.page, vertical = 2.dp),
+            modifier = Modifier.searchColumn().padding(horizontal = ParkGap.page, vertical = 2.dp),
             style = MaterialTheme.typography.bodySmall,
             color = colors.error,
         )
@@ -269,11 +299,25 @@ internal fun SearchField(
             if (size == 20) return@buildList
         }
     }
-    if (rows.isNotEmpty()) LazyColumn(Modifier.heightIn(max = 224.dp)) {
-        items(rows) { item ->
-            ListItem(headlineContent = { Text(item.label) },
-                supportingContent = item.subtitle.takeIf(String::isNotEmpty)?.let { { Text(it) } },
-                modifier = Modifier.clickable { search(item.keyword, item.site) })
+    if (rows.isEmpty()) return
+    val density = LocalDensity.current
+    val bottom = LocalWindowInfo.current.containerSize.height - WindowInsets.safeDrawing.getBottom(density)
+    val remaining = with(density) { (bottom - inputBottom).coerceAtLeast(0).toDp() }
+    Surface(
+        modifier = Modifier.searchColumn().padding(horizontal = ParkGap.page).heightIn(max = minOf(224.dp, remaining)),
+        color = colors.panelFill, shape = MaterialTheme.shapes.small,
+    ) {
+        LazyColumn {
+            items(rows) { item ->
+                ListItem(
+                    headlineContent = { Text(item.label, style = MaterialTheme.typography.bodyLarge) },
+                    supportingContent = item.subtitle.takeIf(String::isNotEmpty)?.let {
+                        { Text(it, style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant) }
+                    },
+                    colors = ListItemDefaults.colors(containerColor = colors.panelFill),
+                    modifier = Modifier.heightIn(min = 56.dp).clickable { search(item.keyword, item.site) },
+                )
+            }
         }
     }
 }

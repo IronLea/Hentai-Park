@@ -1,3 +1,5 @@
+import { SiteDate, siteCalendarDay } from '../site-date.js';
+import { DiscoveryTitle } from '../discovery-translation.js';
 import { useEffect, useRef, useState } from 'react';
 import { EmptyState, StatusMessage } from '@hentai-park/design-system';
 import { api, type AlbumItem } from '../api.js';
@@ -105,10 +107,8 @@ export function AlbumPage({
       if (!row.media.some((m) => (showBlocked || !m.hiddenByPreferences) && (kind === 'all' || m.type === kind))) return false;
       if (!from && !to) return true;
       if (!row.date) return false;
-      const date = new Date(row.date);
-      const day = row.date.length === 10 ? row.date :
-        [date.getFullYear(), String(date.getMonth() + 1).padStart(2, '0'), String(date.getDate()).padStart(2, '0')].join('-');
-      return (!from || day >= from) && (!to || day <= to);
+      const day = siteCalendarDay(String(row.date));
+      return !!day && (!from || day >= from) && (!to || day <= to);
     });
 
   useEffect(() => {
@@ -128,7 +128,7 @@ export function AlbumPage({
 
   return (
     <>
-      <PageHeader title={t('相册')} description={t('按原站顺序浏览高密度媒体画廊，图片与视频支持同流全屏预览。')}>
+      <PageHeader title={t('相册')}>
         <a
           className="navigation-link"
           href={'/source/' + encodeURIComponent(source)}
@@ -139,7 +139,7 @@ export function AlbumPage({
       </PageHeader>
       <StateView loading={sourceState.loading} error={sourceState.error} empty={false}>
         {caps?.album !== true ? (
-          <StatusMessage title={t('此站点暂无可浏览的相册。')}>{t('此站点暂无可浏览的相册。')}</StatusMessage>
+          <StatusMessage title={t('此站点暂无可浏览的相册。')} />
         ) : (
           <>
             <details className="album-options" open={!scope}>
@@ -152,7 +152,7 @@ export function AlbumPage({
                     '?scope=' +
                     encodeURIComponent(JSON.stringify({ feed: feed.key, options: {} }));
                   return (
-                    <a className="chip" key={feed.key} href={href} onClick={(event) => navigateClick(event, navigate, href)}>
+                    <a className="plain-tool" key={feed.key} href={href} onClick={(event) => navigateClick(event, navigate, href)}>
                       {feed.label}
                       {t('相册')}
                     </a>
@@ -160,9 +160,10 @@ export function AlbumPage({
                 })}
               </div>
               {caps.subscription ? (
-                <form
+                <form className="album-target"
                   onSubmit={(event) => {
                     event.preventDefault();
+                    if (!target.trim()) return;
                     navigate(
                       '/album/' +
                         encodeURIComponent(source) +
@@ -175,16 +176,16 @@ export function AlbumPage({
                     {t('频道或用户目标')}
                     <input aria-label={t('相册目标')} required value={target} onChange={(event) => setTarget(event.target.value)} />
                   </label>
-                  <button className="primary-link">{t('打开目标相册')}</button>
+                  <button className="primary-link" disabled={!target.trim()}>{t('打开目标相册')}</button>
                 </form>
               ) : null}
               {!scope ? <p role="status">{t('选择目录，或从站内搜索/筛选打开相册。')}</p> : null}
-              <div className="reader-controls album-filters">
+              {scope && <div className="reader-controls album-filters">
                 <label>
                   {t('每行数量')}
                   <select
                     value={Number(prefs.settings.albumColumns)}
-                    disabled={prefs.busy}
+                    disabled={!prefs.ready}
                     onChange={(event) => void prefs.save({ albumColumns: Number(event.target.value) })}
                   >
                     {[1, 2, 3, 4, 5, 6].map((value) => (
@@ -203,7 +204,7 @@ export function AlbumPage({
                       void prefs.save({ albumCollapsed: event.target.checked });
                     }}
                   />
-                  {t('默认收起媒体')}
+                  {t('默认收起同一作品的图片和视频')}
                 </label>
                 <label>
                   {t('媒体类型')}
@@ -217,8 +218,8 @@ export function AlbumPage({
                   {t('日期范围')}{(from || to) && ' · ' + [from, to].filter(Boolean).join(' – ')}
                 </button>
                 {(from || to) && <button className="chip" onClick={() => { setFrom(''); setTo(''); setDateDraft(undefined); }}>{t('清除日期')}</button>}
-              </div>
-              {dateDraft && (
+              </div>}
+              {scope && dateDraft && (
                 <form className="reader-controls" onSubmit={(event) => {
                   event.preventDefault();
                   setFrom(dateDraft.from); setTo(dateDraft.to); setDateDraft(undefined);
@@ -268,6 +269,7 @@ export function AlbumPage({
                 const media = row.media.filter(
                   (m) => (showBlocked || !m.hiddenByPreferences) && (kind === 'all' || m.type === kind),
                 );
+                const columns = Math.min(Math.max(1, Number(prefs.settings.albumColumns) || 4), Math.max(1, media.length));
                 const streamItems: LightboxMediaItem[] = media.map((m) => ({
                   id: m.id,
                   type: m.type,
@@ -280,7 +282,7 @@ export function AlbumPage({
                     <div className="section-header" style={{ marginBottom: 8 }}>
                       <h2 style={{ margin: 0, fontSize: 16 }}>
                           <a href={href} onClick={(event) => navigateClick(event, navigate, href)}>
-                            {row.title}
+                            <DiscoveryTitle text={row.title} />
                           </a>
                       </h2>
                       <button
@@ -294,18 +296,18 @@ export function AlbumPage({
                       </button>
                     </div>
                     <p style={{ fontSize: 12 }}>
-                      {row.date ? new Date(row.date).toLocaleString() : t('日期未知')}
+                      {row.date ? <SiteDate value={String(row.date)} /> : t('日期未知')}
                       {row.locked ? t(' · 原站锁定，仅公开预览') : ''}
                     </p>
                     {open ? (
                       <>
-                        {row.text ? <p className="article-text">{row.text}</p> : null}
+                        {row.text ? <p className="article-text"><DiscoveryTitle text={row.text} /></p> : null}
                         <div
                           className="album-media-grid"
                           style={{
                             display: 'grid',
                             gridTemplateColumns:
-                              'repeat(' + Math.min(Number(prefs.settings.albumColumns) || 4, Math.max(1, media.length)) + ',minmax(0,1fr))',
+                              `repeat(auto-fit, minmax(min(100%, max(88px, calc((100% - ${(columns - 1) * 10}px) / ${columns}))), 1fr))`,
                             gap: 10,
                           }}
                         >
@@ -319,9 +321,9 @@ export function AlbumPage({
                                   onClick={() => setLightbox({ items: streamItems, index: idx, title: row.title })}
                                 />
                                 {m.type === 'image' ? (
-                                  <CoverImage authorization={m.previewAuthorization ?? m.mediaAuthorization} alt={row.title + ' ' + (idx + 1)} allowUnblur />
+                                  <CoverImage authorization={m.previewAuthorization ?? m.mediaAuthorization} alt={row.title + ' ' + (idx + 1)} allowUnblur sourceBlurred={row.coverBlurred || m.blurred} />
                                 ) : m.previewAuthorization ? (
-                                  <CoverImage authorization={m.previewAuthorization} alt={t('视频预览')} allowUnblur />
+                                  <CoverImage authorization={m.previewAuthorization} alt={t('视频预览')} allowUnblur sourceBlurred={row.coverBlurred || m.blurred} />
                                 ) : (
                                   <span className="muted">{t('视频')}</span>
                                 )}

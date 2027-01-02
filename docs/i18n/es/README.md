@@ -18,16 +18,13 @@
 
 ## Descarga y plataformas
 
-- **Versión estable**: [v0.15.6](https://github.com/twobirdsfly/Hentai-Park/releases/tag/v0.15.6)
-- **Versión preliminar**: [v0.17.2](https://github.com/twobirdsfly/Hentai-Park/releases/tag/v0.17.2)
-
-HentaiPark nació como una aplicación exclusiva para teléfonos Android. **La versión para teléfonos Android sigue siendo la única que recomiendo para el uso diario.** Es la única cuya interfaz y manejo he probado y afinado en dispositivos reales. La versión para tabletas Android y todos los demás clientes siguen en fase de prototipo.
+**Para el uso diario, recomiendo las versiones de Android y Windows.** En ambas he pulido a fondo la interfaz y los controles. Las demás siguen en pruebas.
 
 - **Teléfonos y tabletas Android** admiten el APK para Android 7.0 o posterior. A la mayoría les corresponde `arm64-v8a`. La interfaz y los controles para tabletas siguen en pruebas.
-- **iPhone y iPad** requieren iOS o iPadOS 15 o posterior. Hay que firmar el IPA antes de instalarlo.
 - **Windows** ofrece instaladores y archivos ZIP portátiles para x64 y ARM64.
-- **macOS** tiene un cliente nativo en desarrollo. La versión publicada aún no incluye un paquete para macOS.
-- **Linux** [Compila e instala la versión preliminar nativa](../../linux/DEVELOPMENT.md) en Ubuntu 26.04 x86_64. Aún no hay un paquete publicado.
+- **iPhone y iPad** requieren iOS o iPadOS 15 o posterior. Hay que firmar el IPA antes de instalarlo.
+- **macOS** 12 o posterior admite el ZIP universal para chips de Apple e Intel.
+- **Linux** En Ubuntu 26.04 x86_64 puedes descargar el paquete DEB de prueba o [compilarlo e instalarlo localmente](../../linux/DEVELOPMENT.md).
 - **Web** se puede [alojar en un servidor propio](../../../clients/web/DEPLOYMENT.md) para una persona. El acceso remoto requiere una credencial de la instancia. Se recomienda HTTPS. En una red privada de confianza también se puede usar HTTP. Los clientes no se sincronizan automáticamente.
 
 [Plataformas e instalación](PLATFORMS.md)
@@ -67,7 +64,11 @@ Configura el acceso en Más → Sitios y el proxy en Más → Red cuando sea nec
 
 [Ver todos los sitios, rankings y servicios de búsqueda inversa de imágenes](SITES.md)
 
-**Los complementos de terceros** se publican y mantienen de forma independiente por sus respectivos autores. Los repositorios recomendados en este README sirven solo de referencia. Antes de instalar un complemento o una actualización, evalúa por tu cuenta si es seguro hacerlo.
+## Repositorios recomendados de complementos de terceros
+
+> **Aviso legal**: Los repositorios de complementos de terceros enumerados a continuación se publican y mantienen de forma independiente por sus respectivos autores y no están afiliados a HentaiPark. Se incluyen solo como referencia y HentaiPark no audita, garantiza ni respalda su contenido o código. HentaiPark no asume ninguna responsabilidad por la seguridad, legalidad, disponibilidad ni los riesgos derivados del uso de complementos de terceros. Verifica la fuente y evalúa por tu cuenta si es seguro antes de instalar o actualizar un complemento.
+
+- [sucipnoto5-bit/hentaipark-thirdparty](https://github.com/sucipnoto5-bit/hentaipark-thirdparty)
 
 <a id="faq"></a>
 
@@ -83,7 +84,7 @@ La búsqueda por imagen envía imágenes al servicio elegido; el historial local
 
 **¿No puedes abrir un sitio o contenido?**
 
-Comprueba la conexión y sigue las indicaciones para iniciar sesión, confirmar tu edad o superar la verificación del sitio. En algunas regiones puede ser necesario un VPN o proxy; el sitio original controla el contenido y los permisos. Las comprobaciones de cumpleaños compatibles usan la fecha fija 1999-12-31 solo tras confirmar la mayoría de edad en el dispositivo; no leen tu fecha real.
+Comprueba la conexión y sigue las indicaciones para iniciar sesión, confirmar tu edad o superar la verificación del sitio. En algunas regiones puede ser necesario un VPN o proxy; el sitio original controla el contenido y los permisos.
 
 **¿Puedo enviar comentarios o chat?**
 
@@ -103,6 +104,8 @@ Las partidas en línea no se incluyen en .parkbak. La importación y exportació
 
 Usa Issues e indica versión, sitio y pasos. Oculta cuentas, cookies, tokens, copias y URL firmadas completas.
 
+**Procura no abrir issues ni pull requests para añadir o eliminar complementos en este repositorio.** Los pull requests que añadan o eliminen complementos no pasarán la comprobación obligatoria para la fusión. Agradecemos los informes de errores y las correcciones de los complementos existentes.
+
 [Guía de registros](DIAGNOSTICS.md)
 
 ## Star History
@@ -119,7 +122,7 @@ Usa Issues e indica versión, sitio y pasos. Oculta cuentas, cookies, tokens, co
 
 Todo empezó porque un amigo se quejaba de lo complicado que era encontrar lo que buscaba. Pensé en hacerle un juguetito y no esperaba que le interesara a tanta gente.
 
-La versión de Android quedó casi lista en unas dos semanas. Mi plan era adaptarla después a otras plataformas, pero Claude me bloqueó la cuenta, Gemini me pedía verificar mi identidad cada dos por tres y GPT podía volverse torpe de un momento a otro. Eso ralentizó bastante las actualizaciones. Por ahora recomiendo empezar por la versión de Android.
+La versión de Android quedó casi lista en unas dos semanas. Mi plan era adaptarla después a otras plataformas, pero Claude me bloqueó la cuenta, Gemini me pedía verificar mi identidad cada dos por tres y GPT podía volverse torpe de un momento a otro. Eso ralentizó bastante las actualizaciones.
 
 Si os encontráis algún fallo, podéis abrir un [issue](https://github.com/twobirdsfly/Hentai-Park/issues). También se agradecen los [PR](https://github.com/twobirdsfly/Hentai-Park/pulls) para mejorar el proyecto.
 

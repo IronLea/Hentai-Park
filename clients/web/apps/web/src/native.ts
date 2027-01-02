@@ -1,14 +1,15 @@
 import { uuid } from './uuid.js';
-import { useEffect, useRef, useSyncExternalStore } from 'react';
+import { useEffect, useLayoutEffect, useRef, useSyncExternalStore } from 'react';
 import type { LibraryEntry } from './api.js';
 import { downloadTaskId } from '@hentai-park/domain-model';
 
-export type ProgressState = { position: number; duration?: number; page?: number; pageCount?: number; updatedAt: number };
+export type ProgressState = { position: number; duration?: number; page?: number; pageCount?: number; comicFinished?: boolean; updatedAt: number };
 export type DownloadState = { key: string; status: string; updatedAt: number };
 export type DownloadTelemetrySample = {
   taskId: string;
   status?: string;
   bytes?: number;
+  recordedSeconds?: number;
   completedCount?: number;
   totalCount?: number;
   speed?: number | null;
@@ -17,7 +18,6 @@ export type SharedState = {
   collections: Record<string, LibraryEntry>;
   collectionsReady: boolean;
   downloads: Record<string, DownloadState>;
-  progress: Record<string, ProgressState>;
   incognito: boolean | undefined;
   coverBlur: boolean;
   blockedWords: string[];
@@ -31,7 +31,6 @@ const initialState: SharedState = {
   collections: {},
   collectionsReady: false,
   downloads: {},
-  progress: {},
   incognito: undefined,
   coverBlur: false,
   blockedWords: [],
@@ -39,41 +38,43 @@ const initialState: SharedState = {
 };
 
 export type ThemeMode = 'light' | 'dark';
-function storedTheme(): ThemeMode {
-  try {
-    const value = window.localStorage.getItem('hp-theme');
-    if (value === 'light' || value === 'dark') return value;
-  } catch {
-    /* Local storage is optional. */
-  }
-  return 'dark';
-}
-let theme: ThemeMode = typeof window === 'undefined' ? 'dark' : storedTheme();
+const systemTheme = typeof matchMedia === 'function' ? matchMedia('(prefers-color-scheme: dark)') : undefined;
 const themeListeners = new Set<() => void>();
-export function resolveThemePreference(value: unknown): ThemeMode {
-  if (value === 'light') return 'light';
-  if (value === 'dark') return 'dark';
-  return typeof matchMedia === 'function' && matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+let themePreference: ThemeMode | 'system' = 'system';
+
+function currentTheme(): ThemeMode {
+  if (themePreference !== 'system') return themePreference;
+  return systemTheme?.matches ? 'dark' : 'light';
 }
-export function setThemeMode(next: ThemeMode) {
-  if (theme === next) return;
-  theme = next;
-  try {
-    window.localStorage.setItem('hp-theme', next);
-  } catch {
-    /* Local storage is optional. */
+
+export function setThemePreference(value: unknown) {
+  const previous = themePreference;
+  themePreference = value === 'light' || value === 'dark' ? value : 'system';
+  if (previous !== themePreference) themeListeners.forEach((listener) => listener());
+  return previous;
+}
+
+function subscribeSystemTheme(listener: () => void) {
+  if (!systemTheme) return () => {};
+  if (typeof systemTheme.addEventListener === 'function') {
+    systemTheme.addEventListener('change', listener);
+    return () => systemTheme.removeEventListener('change', listener);
   }
-  themeListeners.forEach((listener) => listener());
+  systemTheme.addListener(listener);
+  return () => systemTheme.removeListener(listener);
 }
+
+function subscribeTheme(listener: () => void) {
+  themeListeners.add(listener);
+  const unsubscribeSystem = subscribeSystemTheme(listener);
+  return () => {
+    themeListeners.delete(listener);
+    unsubscribeSystem();
+  };
+}
+
 export function useThemeMode() {
-  return useSyncExternalStore(
-    (listener) => {
-      themeListeners.add(listener);
-      return () => themeListeners.delete(listener);
-    },
-    () => theme,
-    () => 'dark' as ThemeMode,
-  );
+  return useSyncExternalStore(subscribeTheme, currentTheme, currentTheme);
 }
 
 /* Transient 1Hz download telemetry store (never triggers full-table API re-fetches) */
@@ -154,23 +155,29 @@ if (typeof window !== 'undefined') {
 }
 
 /** Registers a modal/sheet/lightbox/drawer on the mobile back-gesture dismissal stack. */
-export function useBackDismissable(active: boolean, onDismiss: () => void) {
+export function useBackDismissable(active: boolean, onDismiss: () => void, keepOpen = false) {
   const callbackRef = useRef(onDismiss);
   callbackRef.current = onDismiss;
-  useEffect(() => {
+  // A freshly opened sheet must own Back before the first visible frame,
+  // including when the sheet opened after an async request.
+  useLayoutEffect(() => {
     if (!active || typeof window === 'undefined') return;
     const id = uuid();
     let closedByPop = false;
     const entry: { id: string; dismiss: () => void; consumed?: boolean } = {
       id,
       dismiss: () => {
-        closedByPop = true;
+        if (keepOpen) register();
+        else closedByPop = true;
         callbackRef.current();
       },
     };
-    backDismissStack.push(entry);
-    window.history.pushState({ ...window.history.state, hpDismissId: id }, '');
-    navDepth++;
+    function register() {
+      backDismissStack.push(entry);
+      window.history.pushState({ ...window.history.state, hpDismissId: id }, '');
+      navDepth++;
+    }
+    register();
     return () => {
       const idx = backDismissStack.findIndex((item) => item.id === id);
       if (idx >= 0) backDismissStack.splice(idx, 1);
@@ -179,22 +186,18 @@ export function useBackDismissable(active: boolean, onDismiss: () => void) {
         window.history.back();
       }
     };
-  }, [active]);
+  }, [active, keepOpen]);
 }
 
 function normalizeState(value: unknown): SharedState {
   const parsed = value && typeof value === 'object' ? (value as Partial<SharedState>) : {};
   const downloads = parsed.downloads && typeof parsed.downloads === 'object' ? parsed.downloads : {};
-  const progress = parsed.progress && typeof parsed.progress === 'object' ? parsed.progress : {};
   return {
     collections: parsed.collections && typeof parsed.collections === 'object' ? parsed.collections : {},
     collectionsReady: parsed.collectionsReady === true,
     downloads: Object.fromEntries(
       Object.entries(downloads).filter(([key, item]) => typeof key === 'string' && item && typeof item === 'object'),
     ) as SharedState['downloads'],
-    progress: Object.fromEntries(
-      Object.entries(progress).filter(([key, item]) => typeof key === 'string' && item && typeof item === 'object'),
-    ) as SharedState['progress'],
     incognito: typeof parsed.incognito === 'boolean' ? parsed.incognito : undefined,
     coverBlur: parsed.coverBlur === true,
     notificationsEnabled: parsed.notificationsEnabled === true,
@@ -245,7 +248,6 @@ export function createSharedStateStore() {
       // Preserve slice object identities when unchanged so selector subscribers avoid unnecessary re-renders.
       if (next.collections === state.collections) normalized.collections = state.collections;
       if (next.downloads === state.downloads) normalized.downloads = state.downloads;
-      if (next.progress === state.progress) normalized.progress = state.progress;
       if (next.blockedWords === state.blockedWords) normalized.blockedWords = state.blockedWords;
       apply(normalized, broadcast);
     },
@@ -294,8 +296,23 @@ export function onScrollIntent(stop: () => void) {
   };
 }
 
+// An identified item takes precedence over an old pixel offset, even if
+// the page becomes tall enough to restore that offset on the next frame.
+const browseAnchor = 'hp:browse-anchor';
+export function focusBrowseAnchor(target: HTMLElement) {
+  window.dispatchEvent(new Event(browseAnchor));
+  target.focus({ preventScroll: true });
+}
+
 const scrollPositions = new Map<string, number>();
-export function useScrollRestoration(routeKey: string, incognito: boolean | undefined, documentScroll: boolean) {
+export function useScrollRestoration(route: string, incognito: boolean | undefined, documentScroll: boolean) {
+  // Layout belongs to the current visit, so changing it must not create a second scroll position.
+  const routeKey = (() => {
+    if (!/^\/(source\/|search(?:\?|$))/.test(route)) return route;
+    const url = new URL(route, location.origin);
+    url.searchParams.delete('view');
+    return url.pathname + url.search + url.hash;
+  })();
   useEffect(() => {
     if (typeof window === 'undefined') return;
     const previous = window.history.scrollRestoration;
@@ -322,6 +339,7 @@ export function useScrollRestoration(routeKey: string, incognito: boolean | unde
       finished = true;
       clearTimeout(timeout);
       stopListening();
+      window.removeEventListener(browseAnchor, finish);
       observer.disconnect();
       if (frame !== undefined) cancelAnimationFrame(frame);
       frame = undefined;
@@ -389,9 +407,11 @@ export function useScrollRestoration(routeKey: string, incognito: boolean | unde
     };
     window.addEventListener('scroll', persist, { passive: true });
     window.addEventListener('pagehide', persistImmediate);
+    window.addEventListener('hp:before-navigate', persistImmediate);
     const observer = new ResizeObserver(schedule);
     observer.observe(document.body);
     const stopListening = onScrollIntent(finish);
+    window.addEventListener(browseAnchor, finish);
     const timeout = setTimeout(() => {
       if (frame !== undefined) cancelAnimationFrame(frame);
       restore();
@@ -402,6 +422,7 @@ export function useScrollRestoration(routeKey: string, incognito: boolean | unde
       flushStorage();
       finish();
       window.removeEventListener('pagehide', persistImmediate);
+      window.removeEventListener('hp:before-navigate', persistImmediate);
       window.removeEventListener('scroll', persist);
       window.history.scrollRestoration = previous;
     };

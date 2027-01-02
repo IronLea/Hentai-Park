@@ -5,9 +5,11 @@ export type BrowseLayout = 'list' | 'grid';
 export type NetworkMode = 'auto' | 'browser' | 'native';
 export type MediaMode = 'browser' | 'native';
 export type CapabilityName =
+  | 'diagnose'
   | 'feed'
   | 'search'
   | 'searchSuggestions'
+  | 'searchAuthors'
   | 'searchLink'
   | 'detail'
   | 'chapter'
@@ -27,6 +29,9 @@ export type CapabilityName =
   | 'metadataDetail'
   | 'metadataMagnets'
   | 'comments'
+  | 'favorites'
+  | 'favoriteFolders'
+  | 'danmaku'
   | 'interaction'
   | 'related'
   | 'resolveLink'
@@ -67,6 +72,9 @@ export type PluginCapability =
   | { kind: 'metadataDetail'; method: 'metadataDetail'; metadataOnly: true }
   | { kind: 'metadataMagnets'; method: 'metadataMagnets'; metadataOnly: true }
   | { kind: 'comments'; method: 'comments' }
+  | { kind: 'favorites'; method: 'favorites' }
+  | { kind: 'favoriteFolders'; method: 'favoriteFolders' }
+  | { kind: 'danmaku'; method: 'danmaku' }
   | { kind: 'interaction'; method: 'interaction' }
   | { kind: 'related'; method: 'related' }
   | { kind: 'resolveLink'; method: 'resolveLink' }
@@ -99,6 +107,7 @@ export interface CommonFilter {
 }
 export type CommonFilters = Partial<Record<FilterDimension, CommonFilter>>;
 export interface PluginFeed {
+  directory?: { option: string; mode: 'page' | 'shortcut' };
   key: string;
   label: string;
   options?: PluginSetting[];
@@ -118,6 +127,11 @@ export interface NetworkConfirmation {
   message?: string;
 }
 export interface NetworkPermissions {
+  endpoints?: Array<{key: string; origin: string; diagnostics?: {exclude?: string[]}}>;
+  fallback?: 'manual' | 'readonly';
+  legacySetting?: string;
+  legacyIndex?: string;
+  purpose?: 'browse' | 'api';
   mode?: NetworkMode;
   headers?: StringMap;
   origin?: string;
@@ -140,11 +154,12 @@ export interface ImageNetworkPermissions {
   origin?: string;
   domains?: string[];
 }
-export interface ImageDecrypt {
-  type: 'aes-cbc';
-  key: string;
-  iv: string;
-}
+export type ImageDecrypt =
+  | { type: 'aes-cbc'; key: string; iv: string }
+  | { type: 'aes-cbc-file'; padding?: 'pkcs7' | 'none' }
+  | { type: 'aes-ecb'; key: string; padding?: 'pkcs7' | 'none' }
+  | { type: 'xor'; key: string; bytes?: number }
+  | { type: 'base-envelope' };
 export interface AccountField {
   key: string;
   label: string;
@@ -201,6 +216,8 @@ export interface PluginManifest {
   name: string;
   version: string;
   minAppVersion: string;
+  /** Exclusive upper bound for the app versions supported by this plugin. */
+  maxAppVersion?: string;
   apiVersion: number;
   type: PluginType;
   category: PluginCategory;
@@ -223,6 +240,7 @@ export interface PluginManifest {
   navigationDomains?: string[];
   frameDomains?: string[];
   network?: NetworkPermissions;
+  diagnostics?: {checks: string[]; entry: string; speed: string; feed?: string; speedFeed?: string};
   imageHeaders?: StringMap;
   postShortVideos?: boolean;
   reverseSearchCategory?: ReverseSearchCategory;
@@ -238,6 +256,8 @@ export interface PluginManifest {
   searchHint?: string;
   color?: string;
   description?: string;
+  /** Content language of the site, e.g. 'zh' | 'en' | 'ja'; 'multi' for mixed-language sites. */
+  language?: string;
 }
 export type PluginErrorCode =
   | 'NETWORK'
@@ -294,9 +314,11 @@ export const PLUGIN_ERROR_CODES: readonly PluginErrorCode[] = [
   'CONFIRM_REQUIRED',
 ];
 export const CAPABILITY_NAMES: readonly CapabilityName[] = [
+  'diagnose',
   'feed',
   'search',
   'searchSuggestions',
+  'searchAuthors',
   'searchLink',
   'detail',
   'chapter',
@@ -316,6 +338,9 @@ export const CAPABILITY_NAMES: readonly CapabilityName[] = [
   'metadataDetail',
   'metadataMagnets',
   'comments',
+  'favoriteFolders',
+  'favorites',
+  'danmaku',
   'interaction',
   'related',
   'resolveLink',

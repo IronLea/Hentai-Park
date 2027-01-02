@@ -1,4 +1,4 @@
-import { confirmPage } from './confirmation.js';
+import { confirmPage, matchesBirthSubmission } from './confirmation.js';
 import { getSourceUserAgent } from './user-agent.js';
 import { interceptRequests, type ProtocolSession } from './interception.js';
 import { createBrowserTunnel } from './browser-tunnel.js';
@@ -8,7 +8,7 @@ export { fetchBrowserResource } from './resource-fetch.js';
 import { randomUUID } from 'node:crypto';
 import dns from 'node:dns/promises';
 import { access } from 'node:fs/promises';
-import { NetworkBroker, hostAllowed, isPrivateAddress, redirectRequest, validateNetworkUrl } from '@hentai-park/source-host';
+import { NetworkBroker, hostAllowed, redirectRequest, validateNetworkUrl } from '@hentai-park/source-host';
 import { toAbortError } from '@hentai-park/source-contract';
 import type { PluginManifest, NetworkConfirmation } from '@hentai-park/source-contract';
 import type { NetworkRequest, NetworkResponse } from '@hentai-park/source-host';
@@ -54,6 +54,7 @@ export type BrowserTransport = (request: NetworkRequest, domains: string[]) => P
 export interface BrowserDependencies {
   lookup?: typeof dns.lookup;
   transport?: BrowserTransport;
+  adultConfirmed?: () => boolean;
 }
 export type BrowserState =
   | 'idle'
@@ -93,8 +94,9 @@ export interface BrowserPage {
   readHtml?(): Promise<string>;
   confirmation?(
     declaration: NetworkConfirmation,
-    act: boolean,
-  ): Promise<{ gate: boolean; ready: boolean; acted: boolean; navigated?: boolean }>;
+    expectedUrl?: string,
+    act?: boolean, timeout?: number, submittedDocument?: number, allowForm?: (action: string) => void,
+  ): Promise<{ valid: boolean; gate: boolean; ready: boolean; acted: boolean; navigated: boolean; documentId?: number; receipt?: boolean; formAction?: string }>;
   webPlayback?(command: WebVideoCommand): Promise<WebVideoState>;
   webFrame?(): Promise<Buffer>;
   webAudio?(action: 'start' | 'read' | 'stop'): Promise<{ chunks: string[]; active: boolean }>;
@@ -113,6 +115,7 @@ export interface BrowserRoute {
     method(): string;
     postData(): string | null;
     postDataBuffer(): Buffer | null;
+    requestIdentity?: symbol;
     redirectCount?(): number;
     redirectedFrom?(): {
       url(): string;
@@ -139,7 +142,7 @@ export interface BrowserContext {
   newPage(): Promise<BrowserPage>;
   close(): Promise<void>;
   route?(pattern: string, handler: (route: BrowserRoute) => Promise<void>): Promise<void>;
-  cookies?(): Promise<BrowserCookie[]>;
+  cookies?(urls?: string[]): Promise<BrowserCookie[]>;
   addCookies?(cookies: BrowserCookie[]): Promise<void>;
   approveTunnel?(target: URL, addresses: Array<{ address: string; family: number }>): void;
 }
@@ -196,8 +199,11 @@ export class BrowserSession {
   private context?: BrowserContext;
   private page?: BrowserPage;
   private reverseSearchActive = false;
+  private pendingUpload?: { url: string; identity?: symbol };
   private webVideoActive = false;
   private confirmationActive = false;
+  private birthConfirmation = false;
+  private permittedForm?: string;
   private requests = new Set<AbortController>();
   private opening?: Promise<BrowserPage>;
   private releasing?: Promise<void>;
@@ -208,6 +214,7 @@ export class BrowserSession {
     private readonly factory: BrowserFactory,
     private readonly lookup: typeof dns.lookup = dns.lookup,
     private readonly transport?: BrowserTransport,
+    private readonly adultConfirmed?: () => boolean,
   ) {}
 
   private signal(signal?: AbortSignal) {
@@ -277,6 +284,22 @@ export class BrowserSession {
         } catch {}
 
         try {
+          if (this.birthConfirmation && !['GET', 'HEAD'].includes(request.method())) {
+            if (!matchesBirthSubmission(request, this.permittedForm) || !this.adultConfirmed?.()) {
+              throw new BrowserWorkerError('BLOCKED', 'unexpected confirmation request');
+            }
+            this.permittedForm = undefined;
+          }
+          if (this.reverseSearchActive && !['GET', 'HEAD'].includes(request.method())) {
+            const upload = this.pendingUpload;
+            if (request.method() !== 'POST' || !upload || request.url() !== upload.url ||
+                !request.isNavigationRequest() || request.frame().parentFrame() || request.redirectedFrom?.() ||
+                (upload.identity !== undefined && upload.identity !== request.requestIdentity)) {
+              throw new BrowserWorkerError('BLOCKED', 'unexpected reverse search submission');
+            }
+            if (request.requestIdentity === undefined) this.pendingUpload = undefined;
+            else upload.identity = request.requestIdentity;
+          }
           const publicMedia =
             this.webVideoActive &&
             this.manifest.sessionMedia &&
@@ -287,7 +310,7 @@ export class BrowserSession {
           // when backed by real Chromium browser tunnel while keeping strict main-frame/iframe domain isolation!
           const tunnelBacked = Boolean(context.approveTunnel) && !this.transport;
           const staticSubresource =
-            tunnelBacked &&
+            tunnelBacked && !this.birthConfirmation &&
             !request.isNavigationRequest() &&
             ['script', 'stylesheet', 'font', 'image'].includes(request.resourceType());
 
@@ -542,6 +565,7 @@ export class BrowserSession {
       throw new BrowserWorkerError('BLOCKED', 'invalid confirmation declaration');
     }
     this.confirmationActive = true;
+    this.birthConfirmation = Boolean(declaration.auto?.birthDate);
     try {
       const isMultiStage = Boolean(declaration.auto?.questionnaire);
       const budgetMs = isMultiStage ? 24000 : 18000;
@@ -550,30 +574,53 @@ export class BrowserSession {
         async () => {
           const result = await this.navigate(rawUrl, signal);
           if (!this.page?.confirmation) throw new BrowserWorkerError('ENVIRONMENT', 'browser confirmation is unavailable');
-          let attempted = false;
-          let submissions = 0;
-          const maxSubmissions = 4;
           let stableUrl = '';
+          let stableDocument: number | undefined;
           let stableSince = 0;
+          let submittedDocument: number | undefined;
+          let receiptAction: string | undefined;
+          let submissions = 0;
+          const maxSubmissions = this.birthConfirmation ? 1 : 4;
           const deadline = Date.now() + budgetMs;
           while (Date.now() < deadline) {
             this.signal(signal);
-            const state = await this.page.confirmation(declaration, !attempted && submissions < maxSubmissions);
-            if (!state || typeof state.gate !== 'boolean' || typeof state.ready !== 'boolean' || typeof state.acted !== 'boolean') {
+            const canAct = result.state === 'ready' && submissions < maxSubmissions && this.adultConfirmed?.() === true;
+            const state = await this.page.confirmation(declaration, rawUrl,
+              canAct, Math.max(1, deadline - Date.now()), submittedDocument, action => { this.permittedForm = action; });
+            if (!state || state.valid !== true || typeof state.gate !== 'boolean' || typeof state.ready !== 'boolean' ||
+                typeof state.acted !== 'boolean' || typeof state.navigated !== 'boolean') {
               throw new BrowserWorkerError('BROWSER_ERROR', 'invalid confirmation result');
+            }
+            if (state.receipt) {
+              if (!receiptAction || receiptAction !== this.page.url()) throw new BrowserWorkerError('VERIFICATION_REQUIRED', 'unexpected receipt');
+              receiptAction = undefined;
+              stableUrl = '';
+              await this.page.goto(rawUrl, {waitUntil: 'domcontentloaded', timeout: Math.max(1, deadline - Date.now())});
+              continue;
             }
             if (!state.gate && state.ready) {
               const currentUrl = (await checkUrl(this.page.url(), this.manifest.navigationDomains ?? this.manifest.domains, this.lookup)).href;
-              const cookiesReady = requiredCookies.length === 0 || (await this.cookies().then(
+              // 按原始请求地址筛选，表单回执路径上的同名 Cookie 不能证明原页面已可访问。
+              const cookiesReady = requiredCookies.length === 0 || (await this.cookies([rawUrl]).then(
                 (jar) => requiredCookies.every((name) => jar.some((c) => c.name === name && c.value.length > 0)),
                 () => false,
               ));
-              if (cookiesReady) {
-                if (stableUrl !== currentUrl) {
+              if (cookiesReady && this.page.url() === currentUrl && state.documentId !== undefined) {
+                if (stableUrl !== currentUrl || stableDocument !== state.documentId) {
+                  stableDocument = state.documentId;
                   stableUrl = currentUrl;
                   stableSince = Date.now();
                 }
                 if (Date.now() - stableSince >= 500) {
+                  // A scripted submit can hide the gate without changing the document.
+                  // Check the original GET once before exporting its session.
+                  if (receiptAction && !this.permittedForm &&
+                      (currentUrl !== new URL(rawUrl).href || state.documentId === submittedDocument)) {
+                    receiptAction = undefined;
+                    stableUrl = '';
+                    await this.page.goto(rawUrl, {waitUntil: 'domcontentloaded', timeout: Math.max(1, deadline - Date.now())});
+                    continue;
+                  }
                   this.state = 'ready';
                   return {
                     ...result,
@@ -587,11 +634,14 @@ export class BrowserSession {
               }
             } else {
               stableUrl = '';
-              if ((state.gate && !declaration.auto) || (state.gate && !attempted && !state.acted)) {
+              if (state.gate && (!declaration.auto || (!canAct && !submissions))) {
                 throw new BrowserWorkerError('VERIFICATION_REQUIRED', 'declared confirmation requires interaction');
               }
-              if (state.acted) submissions++;
-              attempted = state.navigated ? false : attempted || state.acted;
+              if (state.acted) {
+                submissions++;
+                submittedDocument = state.documentId;
+                receiptAction = state.formAction;
+              }
             }
             await new Promise((resolve) => setTimeout(resolve, state.acted ? 350 : 150));
           }
@@ -605,13 +655,15 @@ export class BrowserSession {
       throw error;
     } finally {
       this.confirmationActive = false;
+      this.birthConfirmation = false;
+      this.permittedForm = undefined;
     }
   }
 
-  async cookies(): Promise<BrowserCookie[]> {
+  async cookies(urls?: string[]): Promise<BrowserCookie[]> {
     if (this.webVideoActive) throw new BrowserWorkerError('BLOCKED', 'web player Cookie export is forbidden');
     if (!this.context?.cookies) throw new BrowserWorkerError('ENVIRONMENT', 'browser cookie extraction is unavailable');
-    return (await this.context.cookies()).filter((cookie) =>
+    return (await this.context.cookies(urls)).filter((cookie) =>
       hostAllowed(cookie.domain.replace(/^\./, ''), this.manifest.domains),
     );
   }
@@ -698,10 +750,13 @@ export class BrowserSession {
           if (!page.uploadImage || !page.waitResultUrl || !page.waitReverseSearchResult || !page.readHtml) {
             throw new BrowserWorkerError('ENVIRONMENT', 'browser reverse search operations are unavailable');
           }
+          this.pendingUpload = { url: new URL(descriptor.uploadUrl).href };
           await page.uploadImage({ uploadUrl: descriptor.uploadUrl, fileField: descriptor.fileField, image });
           await page.waitResultUrl(descriptor.resultPath, descriptor.resultQuery);
           let result = await checkUrl(page.url(), this.manifest.domains, this.lookup);
-          if (result.pathname !== descriptor.resultPath || !result.searchParams.get(descriptor.resultQuery)?.trim()) {
+          this.pendingUpload = undefined;
+          const ids = result.searchParams.getAll(descriptor.resultQuery);
+          if (result.pathname !== descriptor.resultPath || ids.length !== 1 || !ids[0]?.trim()) {
             throw new BrowserWorkerError('BROWSER_ERROR', 'reverse search result URL does not match');
           }
           const merged = new URL(result);
@@ -712,8 +767,10 @@ export class BrowserSession {
           }
           if (
             result.pathname !== descriptor.resultPath ||
-            !result.searchParams.get(descriptor.resultQuery)?.trim() ||
-            Object.entries(descriptor.resultParams ?? {}).some(([key, value]) => result.searchParams.get(key) !== value)
+            result.searchParams.getAll(descriptor.resultQuery).length !== 1 ||
+            result.searchParams.get(descriptor.resultQuery) !== ids[0] ||
+            Object.entries(descriptor.resultParams ?? {}).some(([key, value]) =>
+              result.searchParams.getAll(key).length !== 1 || result.searchParams.get(key) !== value)
           ) {
             throw new BrowserWorkerError('BROWSER_ERROR', 'reverse search result parameters were lost');
           }
@@ -725,16 +782,17 @@ export class BrowserSession {
           const finalUrl = await checkUrl(page.url(), this.manifest.domains, this.lookup);
           if (
             finalUrl.pathname !== descriptor.resultPath ||
-            !finalUrl.searchParams.get(descriptor.resultQuery)?.trim() ||
-            finalUrl.searchParams.get(descriptor.resultQuery) !== result.searchParams.get(descriptor.resultQuery) ||
-            Object.entries(descriptor.resultParams ?? {}).some(([key, value]) => finalUrl.searchParams.get(key) !== value)
+            finalUrl.searchParams.getAll(descriptor.resultQuery).length !== 1 ||
+            finalUrl.searchParams.get(descriptor.resultQuery) !== ids[0] ||
+            Object.entries(descriptor.resultParams ?? {}).some(([key, value]) =>
+              finalUrl.searchParams.getAll(key).length !== 1 || finalUrl.searchParams.get(key) !== value)
           ) {
             throw new BrowserWorkerError('BROWSER_ERROR', 'reverse search result changed during read');
           }
           return { url: finalUrl.href, html };
         },
         signal,
-        40000,
+        120000,
       );
     } catch (error) {
       this.state = signal?.aborted ? 'cancelled' : 'failed';
@@ -830,7 +888,7 @@ export class BrowserWorker {
     if (this.sessions.size >= this.maxSessions) {
       throw new BrowserWorkerError('BROWSER_ERROR', 'browser session limit reached');
     }
-    const session = new BrowserSession(manifest, this.factory, this.dependencies.lookup, this.dependencies.transport);
+    const session = new BrowserSession(manifest, this.factory, this.dependencies.lookup, this.dependencies.transport, this.dependencies.adultConfirmed);
     this.sessions.set(session.id, session);
     return session.id;
   }
@@ -874,7 +932,8 @@ export interface PlaywrightEnvironment {
   packageVersion?: string;
 }
 
-interface PlaywrightPage extends BrowserPage, Pick<import('playwright').Page, 'evaluateHandle' | 'waitForLoadState'> {
+interface PlaywrightPage extends BrowserPage, Pick<import('playwright').Page, 'evaluateHandle' | 'waitForLoadState' | 'mainFrame'> {
+  on(event: 'response', handler: (response: import('playwright').Response) => void): void;
   route?: (url: string, handler: (route: unknown) => unknown) => Promise<void>;
   evaluate<R, A>(code: (argument: A) => R | Promise<R>, argument: A): Promise<R>;
   waitForURL(predicate: (url: URL) => boolean, options: { timeout: number; waitUntil?: string }): Promise<void>;
@@ -984,7 +1043,7 @@ export async function playwrightFactory(options: PlaywrightOptions = {}): Promis
       route: async (_pattern, handler) => {
         routeHandler = handler;
       },
-      cookies: () => context.cookies(),
+      cookies: (urls) => context.cookies(urls),
       addCookies: (cookies) => context.addCookies(cookies),
       async newPage() {
         if (closed) throw new BrowserWorkerError('BROWSER_ERROR', 'browser context is closed');
@@ -998,6 +1057,10 @@ export async function playwrightFactory(options: PlaywrightOptions = {}): Promis
         } finally {
           creatingPage = false;
         }
+        let documentResponse: import('playwright').Response | undefined;
+        page.on('response', (response) => {
+          if (response.request().isNavigationRequest() && response.frame() === page.mainFrame()) documentResponse = response;
+        });
         const alive = () => {
           if (closed || disconnected || page.isClosed()) {
             throw new BrowserWorkerError('BROWSER_ERROR', 'browser playback process exited');
@@ -1060,15 +1123,16 @@ export async function playwrightFactory(options: PlaywrightOptions = {}): Promis
           },
           waitResultUrl: (path, query) =>
             page.waitForURL((url) => url.pathname === path && Boolean(url.searchParams.get(query)?.trim()), {
-              timeout: 25000,
+              timeout: 60000,
               waitUntil: 'domcontentloaded',
             }),
           async waitReverseSearchResult(condition) {
             let previous = '';
             let stableSince = 0;
-            const deadline = Date.now() + 25000;
+            const deadline = Date.now() + 60000;
             while (Date.now() < deadline) {
               const snapshot = await page.evaluate(({ resultSelector, emptySelector, emptyText }) => {
+                if (document.readyState !== 'complete') return { ready: false, key: '' };
                 if (resultSelector) {
                   const nodes = document.querySelectorAll(resultSelector);
                   const links = Array.from(nodes).filter(
@@ -1092,13 +1156,14 @@ export async function playwrightFactory(options: PlaywrightOptions = {}): Promis
                     return { ready: true, key: JSON.stringify({ kind: 'empty', text: text.slice(0, 4096) }) };
                   }
                 }
-                return { ready: false, key: '' };
+                // Only the source parser can distinguish a localized empty page from invalid markup.
+                return { ready: false, key: JSON.stringify([location.href, performance.timeOrigin]) };
               }, condition);
-              if (snapshot.ready) {
+              if (snapshot.key) {
                 if (snapshot.key !== previous) {
                   previous = snapshot.key;
                   stableSince = Date.now();
-                } else if (Date.now() - stableSince >= 500) {
+                } else if (Date.now() - stableSince >= (snapshot.ready ? 500 : 20000)) {
                   return;
                 }
               } else {
@@ -1112,13 +1177,25 @@ export async function playwrightFactory(options: PlaywrightOptions = {}): Promis
           async readHtml() {
             return page.evaluate(() => {
               if (!document.documentElement) throw Error('result document is missing');
+              const encoder = new TextEncoder();
+              const fits = (html: string) => html.length <= 4194304 && encoder.encode(html).byteLength <= 4194304;
               const html = '<!doctype html>' + document.documentElement.outerHTML;
-              if (new TextEncoder().encode(html).byteLength > 4 * 1024 * 1024) throw Error('result document exceeds limit');
-              return html;
+              if (fits(html)) return html;
+              const copy = document.documentElement.cloneNode(true) as Element;
+              copy.querySelectorAll('script,style,noscript,template').forEach((node) => node.remove());
+              const compact = '<!doctype html>' + copy.outerHTML;
+              if (!fits(compact)) throw Error('result document exceeds limit');
+              return compact;
             }, undefined);
           },
-          async confirmation(declaration, act) {
-            return confirmPage(page, declaration, act);
+          async confirmation(declaration, expectedUrl, act, timeout, submittedDocument, allowForm) {
+            const response = documentResponse;
+            if (response?.status() !== 200) throw new BrowserWorkerError('VERIFICATION_REQUIRED', 'unexpected confirmation response');
+            const state = await confirmPage(page, declaration, expectedUrl, act, timeout, submittedDocument, allowForm);
+            if (state.receipt && (response !== documentResponse || response.request().method() !== 'POST')) {
+              throw new BrowserWorkerError('VERIFICATION_REQUIRED', 'unexpected confirmation receipt');
+            }
+            return state;
           },
           webFrame: () => {
             alive();

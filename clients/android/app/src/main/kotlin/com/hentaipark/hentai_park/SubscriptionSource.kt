@@ -67,12 +67,12 @@ internal fun SubscriptionSource(store:ProgressStore,prefs:ReaderPreferences,sour
                     scope.launch {
                         try {
                             if(communities) {
-                                val normalized=JSONObject(reader.read(context,prefs.proxy) { s,r ->
+                                val normalized=JSONObject(reader.read(context) { s,r ->
                                     s.browse(source,BrowseMethod.SUBSCRIPTION_NORMALIZE,JSONArray().put("posts").put(value).toString(),r)
                                 })
                                 require(normalized.optString("kind")=="community")
                             }
-                            val found=JSONObject(reader.read(context,prefs.proxy){ s,r ->
+                            val found=JSONObject(reader.read(context){ s,r ->
                                 s.browse(source,BrowseMethod.SUBSCRIPTION_RESOLVE,JSONArray().put(value).toString(),r)
                             })
                             val id=found.getString("id")
@@ -85,7 +85,7 @@ internal fun SubscriptionSource(store:ProgressStore,prefs:ReaderPreferences,sour
                 }
             }) { Text(prefs.tr(if(resolving) "加载中" else "打开")) }
             if(error.isNotEmpty()) Text(prefs.tr(error))
-            if(spec?.optBoolean("joinedTargets")==true) OutlinedButton(onClick={selecting=true}) {
+            if(spec?.optBoolean("joinedTargets")==true) ParkSecondaryButton(onClick={selecting=true}) {
                 Text(prefs.tr(if(communities) "已加入频道" else "已加入或已关注"))
             }
             if(loadError) Failure("加载失败",prefs::tr) {revision++}
@@ -120,7 +120,7 @@ private fun JoinedTargetPicker(source:String,prefs:ReaderPreferences,communities
             if(communities) params.put("kind","community")
             if(query.isNotEmpty()) params.put("query",query)
             cursor?.let { params.put("cursor",it) }
-            val page=JSONObject(reader.read(context,prefs.proxy){s,r ->
+            val page=JSONObject(reader.read(context){s,r ->
                 s.browse(source,BrowseMethod.SUBSCRIPTION_TARGETS,JSONArray().put(params).toString(),r)
             })
             val fetched=page.getJSONArray("targets").objects().filter { it.optString("id").isNotBlank() }
@@ -139,7 +139,7 @@ private fun JoinedTargetPicker(source:String,prefs:ReaderPreferences,communities
     val visible=rows.filter { (applied && filter.equals(query,true)) || it.optString("id").contains(filter,true) || it.optString("label").contains(filter,true) }
     AlertDialog(onDismissRequest=close,title={Text(prefs.tr("已加入或已关注"))},text={
         Column {
-            ParkSearchInput(input,{input=it},prefs.tr("搜索"),Modifier.fillMaxWidth()) {
+            ParkSearchInput(input,{input=it},prefs.tr("搜索"),Modifier.padding(bottom = ParkGap.s)) {
                 query=filter;cursor=null;next=null;revision++
             }
             LazyColumn(Modifier.weight(1f,false)) {
@@ -148,7 +148,7 @@ private fun JoinedTargetPicker(source:String,prefs:ReaderPreferences,communities
                     TextButton(onClick={open(id,label)}) {Text(label)}
                 }
                 item {
-                    if(loading) CircularProgressIndicator()
+                    if(loading) InlineLoading()
                     else if(error.isNotBlank()) Failure(error,prefs::tr) {
                         if(error=="分页链接无效") {cursor=null;next=null}
                         revision++

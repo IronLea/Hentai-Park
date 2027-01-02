@@ -118,7 +118,7 @@
     },
     key: 'book18',
     name: '色文网',
-    version: '0.0.12', minAppVersion: '0.9.2',
+    version: '0.0.15', minAppVersion: '0.9.2',
     type: 'novel',
     category: 'novel',
     language: 'zh',
@@ -126,16 +126,17 @@
     homepage: HOME,
     domains: ['www.book18.org'],
     description: '中文长篇与短篇小说，支持推荐、搜索、目录和正文阅读',
-    network: { mode: 'native', vpnHint: true },
+    diagnostics: {checks: {auto: true}},
+    network: {endpoints: [{key: 'primary', origin: 'https://www.book18.org'}], mode: 'native', vpnHint: true },
     linkPatterns: ['book18\\.org/(chapters/[^?#\\s]+|[0-9]+)'],
     idPattern: '^(?:[1-9]\\d*|chapters/.+)$',
     defaultFeed: 'recommend',
     feeds: [
       { key: 'recommend', label: '推荐' },
-      { key: 'popular', label: '热门' },
+      { key: 'popular', label: '热门', options: [{key: 'sort', label: '排序', default: 'views', values: [{value: 'views', label: '热门'}, {value: 'hits', label: '最多观看'}, {value: 'likes', label: '点赞数'}]}] },
       { key: 'latest', label: '最新' },
       { key: 'short', label: '短篇' },
-      { key: 'categories', label: '分类', options: [{key: 'category', label: '分类', type: 'select', default: '', dynamic: true, values: []}] },
+      { key: 'categories', label: '分类', directory: {option: 'category', mode: 'page'}, options: [{key: 'category', label: '分类', type: 'select', default: '', dynamic: true, values: []}] },
     ],
     async filterOptions(req) {
       if (req.scope !== 'feed' || req.feed !== 'categories' || req.filter !== 'category') return [];
@@ -158,12 +159,15 @@
       if (!['recommend', 'popular', 'latest', 'short'].includes(key))
         throw Park.error('CONFIG', '未知列表');
       if (key === 'short') return list(this, req, '/article/index', {});
+      const sort = req.options?.sort || 'views';
+      if (key === 'popular' && !['views', 'hits', 'likes'].includes(sort))
+        throw Park.error('CONFIG', '筛选参数无效');
       return list(this, req, '/', {
         sort:
           key === 'recommend'
             ? 'score'
             : key === 'popular'
-              ? 'views'
+              ? sort
               : 'modified',
       });
     },

@@ -18,16 +18,13 @@
 
 ## Download and platforms
 
-- **Stable**: [v0.15.6](https://github.com/twobirdsfly/Hentai-Park/releases/tag/v0.15.6)
-- **Preview**: [v0.17.2](https://github.com/twobirdsfly/Hentai-Park/releases/tag/v0.17.2)
-
-HentaiPark started as an app just for Android phones. **The Android phone app is still the only version I recommend for everyday use.** It’s the only one whose layout and interactions I’ve tested and fine-tuned on real devices. The Android tablet experience and every other client are still prototypes.
+**For everyday use, I recommend Android and Windows.** I’ve fine-tuned the layout and controls on both platforms. The other versions are still in testing.
 
 - **Android phones and tablets** can both use the Android 7.0+ APK. Most devices take `arm64-v8a`. The tablet layout and controls are still being tried out.
-- **iPhone and iPad** require iOS or iPadOS 15 or later. Sign the IPA before installing it.
 - **Windows** has x64 and ARM64 installers and portable ZIPs.
-- **macOS** has a native client in development. The current release has no macOS download.
-- **Linux** [Build and install the native preview](../../linux/DEVELOPMENT.md) on Ubuntu 26.04 x86_64. There is no Linux release download yet.
+- **iPhone and iPad** require iOS or iPadOS 15 or later. Sign the IPA before installing it.
+- **macOS** 12 or later supports the universal ZIP for Apple silicon and Intel.
+- **Linux** users on Ubuntu 26.04 x86_64 can download the preview DEB or [build and install it locally](../../linux/DEVELOPMENT.md).
 - **Web** can be [self-hosted](../../../clients/web/DEPLOYMENT.md) for one user. Remote access requires an instance credential. Use HTTPS or connect over HTTP on a trusted private network. Data doesn’t sync automatically across clients.
 
 [Platforms and installation](PLATFORMS.md)
@@ -67,7 +64,11 @@ Configure sign-in under More → Sites and proxies under More → Network when n
 
 [View all sites, rankings and reverse image search services](SITES.md)
 
-**Third-party plugins** are published and maintained independently by their authors. Repository recommendations in this README are for reference only. Before installing a plugin or an update, decide for yourself whether it is safe to use.
+## Recommended third-party plugin repositories
+
+> **Disclaimer**: The third-party plugin repositories listed below are published and maintained independently by their respective authors and are not affiliated with HentaiPark. They are listed for reference only and are not audited, guaranteed, or endorsed by HentaiPark. HentaiPark assumes no responsibility for the security, legality, availability, or risks of using third-party plugins. Verify the source and decide for yourself whether a plugin is safe before installing or updating it.
+
+- [sucipnoto5-bit/hentaipark-thirdparty](https://github.com/sucipnoto5-bit/hentaipark-thirdparty)
 
 <a id="faq"></a>
 
@@ -83,7 +84,7 @@ Image search sends images to the selected service; local image search history is
 
 **A site will not open or content is unavailable?**
 
-Check your connection, then sign in, confirm your age or complete site verification as prompted. Some regions may require a VPN or proxy; content and access are controlled by the original site. For supported birthday checks, the app uses the fixed date 1999-12-31 only after local adult confirmation; it does not read your real birthday.
+Check your connection, then sign in, confirm your age or complete site verification as prompted. Some regions may require a VPN or proxy; content and access are controlled by the original site.
 
 **Can I send comments or live chat?**
 
@@ -103,6 +104,8 @@ Online game saves are excluded from .parkbak. The separate in-game import/export
 
 Use Issues and include the app version, site and steps to reproduce. Redact accounts, cookies, tokens, backups and full signed URLs.
 
+**Please avoid opening issues or pull requests to add or remove plugins in this repository.** Pull requests that add or remove plugins will fail the required merge check. Bug reports and fixes for existing plugins are welcome.
+
 [Log guide](DIAGNOSTICS.md)
 
 ## Star History
@@ -119,7 +122,7 @@ Use Issues and include the app version, site and steps to reproduce. Redact acco
 
 It started when a friend complained about how much trouble it was to find things. I thought I’d build them a little toy, and I didn’t expect so many people to take an interest.
 
-The Android app was mostly done in about two weeks. I planned to bring it to other platforms next, but Claude banned my account, Gemini kept asking me to verify my identity, and GPT could get dumber at any moment. That slowed updates down quite a bit. For now, I recommend starting with the Android app.
+The Android app was mostly done in about two weeks. I planned to bring it to other platforms next, but Claude banned my account, Gemini kept asking me to verify my identity, and GPT could get dumber at any moment. That slowed updates down quite a bit.
 
 If you run into a problem, please open an [issue](https://github.com/twobirdsfly/Hentai-Park/issues). [PRs](https://github.com/twobirdsfly/Hentai-Park/pulls) to improve the project are welcome too.
 

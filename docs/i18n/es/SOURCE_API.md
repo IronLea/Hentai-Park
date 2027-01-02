@@ -114,6 +114,8 @@ Las capacidades (`capabilities`) las exporta el entorno a partir de los métodos
 
 Al principio se muestran hasta 20 resultados. `reverseSearchMore(continuation)` carga los demás cuando se solicitan. Conserva la continuación solo en la memoria de esa consulta. Para cargas en el navegador, `reverseSearchResult(page)` analiza el resultado en la misma sesión. Solo se permiten los dominios declarados, HTTPS y el puerto 443. No guardes imágenes, respuestas ni credenciales, tampoco en los registros.
 
+Android y Windows pueden pasar `{batchSize: 20}` como segundo argumento. Devuelve los resultados acumulados en `{matches, continuation}` en el orden original. En el último lote o si falta el segundo argumento, devuelve el arreglo completo. Marca los enlaces de redirección del servicio con `indirect: true`. Su destino no está verificado.
+
 ```js
 return { browser: {
   url: 'https://example.org/',
@@ -159,6 +161,8 @@ Elige `defaultFeed` en el orden **recomendados > clasificaciones > populares**; 
 
 Las fuentes que permiten acceso anónimo pero requieren iniciar sesión para las recomendaciones declaran `anonymousDefaultFeed: 'ranking'`. Debe apuntar a una entrada de `feeds` cuyo acceso anónimo se haya verificado, preferiblemente una clasificación. El inicio y la página de la fuente usan esta entrada sin sesión y `defaultFeed` con sesión; se conserva la pestaña elegida explícitamente. No interpretes toda lista vacía o error de red como una sesión anónima.
 
+En la primera página de `feed(key, req)`, el cliente puede ofrecer `req.onFirstBatch`. El complemento puede llamar una vez a `req.onFirstBatch?.(items)` con las primeras obras filtradas en el orden final. Debe devolver la página completa con esas obras. Solo el resultado final determina la paginación y la caché. Propaga los errores de los lotes posteriores como de costumbre.
+
 ### Opciones
 
 El cliente reserva `siteUserAgent`, `siteRequestHeaders` y `siteCookieImport`. Los complementos no declaran estos ajustes ni pueden leerlos mediante `this.config`.
@@ -201,6 +205,8 @@ Las opciones de selección de `feeds[].options` y `searchFilters` pueden declara
 
 `filterOptions(request)` devuelve un array de opciones. La solicitud contiene `scope: 'feed' | 'search'`, `filter` y `values`; los listados incluyen `feed` y las búsquedas pueden incluir `keyword`. `values` solo contiene padres directos declarados, nunca cuentas, ajustes ni filtros ajenos. Los hijos no se cargan si un padre está vacío o sin seleccionar.
 
+Un canal puede declarar un directorio de categorías en `feeds[].directory`, por ejemplo `{option: "category", mode: "page"}`. El campo `option` debe referirse a un campo `select` o `multi` del mismo canal. Con `page` se abre el directorio y se cargan las obras tras elegir. Con `shortcut` se ofrece acceso al directorio junto a los resultados habituales. Las dependencias, opciones y valores originales siguen usando `options` y `filterOptions`. La búsqueda, las clasificaciones y los permisos se mantienen. Los clientes anteriores y los canales sin esta declaración conservan los filtros originales.
+
 Declara `keywordDependent: true` si las opciones dependen de la palabra clave. Cambiarla restablece esa opción y sus descendientes y conserva los demás filtros. Los padres de `values` deben ser cadenas, números o booleanos, nunca arrays de selección múltiple. Las etiquetas remotas no son texto fijo de interfaz; se permite la traducción de contenido y etiquetas.
 
 Devuelve como máximo 500 entradas `{value, label, color?}`. Los valores son cadenas únicas o números finitos. Las etiquetas son nombres originales no vacíos, sin caracteres de control y de hasta 256 caracteres; los colores tienen seis dígitos hexadecimales. Divide catálogos grandes en grupos en cascada sin truncarlos silenciosamente. Las etiquetas remotas no se traducen automáticamente.
@@ -221,24 +227,24 @@ async filterOptions({scope, feed, filter, keyword, values}) {
 ### Red
 
 - `network.mode: 'auto'` (por defecto): primero usa HTTP nativo. En solicitudes GET/HEAD HTTPS del mismo origen sin cuerpo, los desafíos de Cloudflare, HTTP 403, 429 o errores de conexión recuperables activan un único reintento en el navegador. DNS, TLS, tiempos de espera, errores de flujo de respuesta y respuestas 5xx normales no activan el navegador para evitar latencia adicional. El destino debe estar dentro de los dominios declarados por la fuente y se mantienen las restricciones de mismo origen y redirección.
-- `network.mode: 'native'`: Fuerza HTTP nativo con cookies persistentes y el proxy configurado. Una comprobación de Cloudflare devuelve `CLOUDFLARE` para reintentar en la app; si el error incluye una URL de verificación del sitio, el usuario puede abrir su página de confirmación.
+- `network.mode: 'native'`: Fuerza HTTP nativo con cookies persistentes. Las aplicaciones nativas usan el proxy configurado en la aplicación. Si el campo está vacío, usan el proxy y las excepciones del sistema para cada destino. La versión web usa la configuración del servidor. Una comprobación de Cloudflare devuelve `CLOUDFLARE` para reintentar en la app; si el error incluye una URL de verificación del sitio, el usuario puede abrir su página de confirmación.
 
   Los documentos navegan entre dominios declarados con el mismo protocolo y puerto. Si no se indica, el `origin` de la petición se obtiene de la URL del sitio de destino. La respuesta conserva la `url` final.
 
   El cambio automático excluye `followRedirects: false`, `connectAddress` y errores de red sin clasificar. Las solicitudes GET/HEAD del navegador sin cuerpo tienen como máximo tres intentos ordinarios y una repetición adicional tras la verificación, solo ante fallos de conexión o HTTP 408, 500, 502, 503 y 504; no se repiten 429 ni tiempos de espera. Cada solicitud lógica admite una sola navegación de verificación entre todos sus intentos. El inicio, las solicitudes, la lectura del documento y el cierre tienen esperas limitadas. Las cabeceras API personalizadas se envían mediante `fetch()`, sin sustituir la solicitud por una navegación. El HTML reutilizado conserva su estado de error; `responseType: 'base64'` devuelve los bytes originales en base64.
 
+  Usa `document: true` para páginas HTML públicas del mismo origen. En modo `auto` o `browser`, Windows puede leer una solicitud GET de texto por HTTPS en el puerto 443 en un documento aislado sin scripts. Debe permitir redirecciones y omitir las cabeceras personalizadas, el cuerpo y la dirección de conexión explícita. Los demás entornos mantienen su comportamiento. No se amplían los dominios permitidos ni los permisos para repetir solicitudes tras la verificación.
+
 - `network.vpnHint: true`: decláralo en sitios que puedan necesitar VPN o proxy en China continental; las esperas de más de 8 segundos y los fallos mencionarán «puede necesitar VPN o proxy». No atribuyas todos los errores a la VPN.
-- `network.confirmation: { selector, readySelector, requiredCookies, auto: { clickSelector, checkSelector?, birthDate? }, message }`: Declara la confirmación de edad. `selector` identifica el diálogo, `auto.clickSelector` su único botón de confirmación, `readySelector` el contenido accesible y `requiredCookies` los nombres de cookies necesarios tras confirmar. Solo después de confirmar la mayoría de edad al entrar en la app, el navegador oculto simula un clic y comprueba que desaparezca el diálogo, aparezca el contenido, existan las cookies y termine la navegación. Las reglas incompletas, no coincidentes o fallidas permiten reintentar. Si el error incluye una URL de verificación del sitio, se puede abrir, resolver manualmente y pulsar Hecho. Se mantienen los límites de dominio y la separación de cookies; las notificaciones de operaciones no repiten automáticamente la acción original. No sirve para iniciar sesión, pagar o publicar.
-
-`auto.birthDate` declara `{dateSelector}` o `{yearSelector, monthSelector, daySelector}`. Solo tras confirmar localmente la mayoría de edad y si los campos y el botón son únicos en el mismo formulario de edad del mismo origen, sin otras entradas enviables, el entorno rellena y envía la fecha fija 1999-12-31. Si no coincide, no actúa ni lee la fecha real.
-
-`auto.checkSelector` opcional marca una única casilla dentro de la verificación de edad. Los cuestionarios pueden declarar `auto.questionnaire: {rowSelector, submitSelector, answers: [{question, answer}]}`. Solo enviar automáticamente tras confirmar la mayoría de edad en la aplicación, con todas las preguntas y respuestas completas coincidentes, un solo formulario y un botón de envío único. No adivinar preguntas desconocidas o ambiguas ni rellenar formularios de acceso u otros.
+- `network.confirmation` · `selector`, `readySelector`, `requiredCookies`, `message` — Android, Apple, Windows, Linux y Web comprueban el aviso, el contenido y las cookies necesarias. Tras confirmar la mayoría de edad, la página aislada puede ejecutar las acciones declaradas del mismo origen. También se puede intervenir en el sitio. Si el documento y la URL permanecen estables al menos 500 ms, se puede repetir una vez la lectura original. Un cambio de origen, la caducidad de la sesión o la cancelación impiden repetirla. El formulario de fecha de nacimiento declarado solo se puede enviar una vez por proceso de confirmación. Una respuesta JSON activa una nueva comprobación de la página original y por sí sola no demuestra que se haya completado la confirmación.
 - Los errores de red llevan los campos seguros `diagnostics` `host`, `transport` y `reason`, que distinguen certificados TLS, negociación, DNS, conexión y tiempos de espera; los registros automáticos solo guardan esos campos. `reason: 'TLS_HANDSHAKE_TERMINATED'` solo significa que `HandshakeException.message` nativo es exactamente `Connection terminated during handshake` (la conexión se cortó antes de completar la negociación, no un fallo de certificado); solo los GET/HEAD HTTPS sin cuerpo se reintentan una vez, y nada más se reintenta.
 
 ### Imágenes
 
 - `imageNetwork: { mode: 'browser', origin, domains }`: Los dominios y subdominios de imágenes son independientes de las cookies del sitio. `origin` puede pertenecer al sitio o a imágenes. Usa HTTPS 443 y cabeceras permitidas, con la sesión del navegador para imágenes del mismo origen si origin pertenece al sitio; las imágenes de otro origen, los orígenes externos y los vídeos no envían credenciales, y admite redirecciones entre dominios autorizados. Se mantienen el límite de 20 MiB, descifrado, formato, decodificación y caché por sitio. Sin declaración se usa transporte nativo. Consulte los permisos de medios para las limitaciones de redirección del navegador por plataforma.
-- `imageDecrypt` declara AES-CBC, clave e IV UTF-8, sin listas de dominios. Las imágenes normales pasan directamente; el resto se descifra y valida como imagen antes de guardarlo en caché.
+- `imageDecrypt` admite cinco modos sin listas de dominios: AES-CBC con `key`/`iv` UTF-8 fijos (PKCS#7 estricto), XOR cíclico (`type: 'xor'`, clave UTF-8 de 1–256 bytes; con `bytes` omitido se aplica XOR cíclico a todo el texto Base64, y con `bytes` presente solo a los primeros N bytes del binario original) y el sobre `base:<key>:<mime>:<urlsafe-base64-ct>` (`type: 'base-envelope'`, AES-256-ECB/PKCS#7 con clave SHA-256). Si `bytes` está presente (incluido `null`), debe ser un entero entre 1 y 20971520; los valores no enteros, de tipo no numérico o fuera de rango no son configuración válida. Las imágenes normales pasan directamente; el resto se descifra y valida como imagen antes de guardarlo en caché.
+- `aes-cbc-file` — Calcula el MD5 del texto UTF-8 anterior al primer punto del último segmento de la ruta de la URL. Usa los 16 bytes del resumen como clave e IV de AES-128-CBC.
+- `aes-ecb` — Usa una clave UTF-8 fija de 16, 24 o 32 bytes. El relleno predeterminado de ambos modos es `padding: "pkcs7"`. Con `padding: "none"`, el tamaño del texto cifrado debe ser múltiplo de 16 bytes.
 
 ```js
 imageDecrypt: {
@@ -263,6 +269,7 @@ media: { mode: 'native', scope: 'session', origin: 'https://example.com' },
 ```
 
 - `media.mode` es `'native'` o `'browser'`. `media.origin` debe pertenecer a los sitios del plugin, usar HTTPS en el puerto 443 y no llevar credenciales, consulta ni fragmento.
+- En modo navegador, `videos()` puede indicar en `headers.Origin` el origen de inicio de la sesión HLS. Solo se admite un origen HTTPS sin ruta incluido en `domains`. Si se omite, se usa `media.origin`.
 - `'native'`: Usa un cliente independiente sin cookies, Authorization ni autenticación de proxy; comprueba cada redirección antes de conectar. Permite `Referer`, `Origin`, `Accept`, `Accept-Language`; las dos primeras pertenecen a dominios declarados del sitio, incluidos subdominios de idioma. `Origin` contiene solo el origen.
 - `media.referrerDomains` es opcional, solo para medios de vídeo nativos y con un máximo de 16 dominios públicos válidos (incluidos subdominios). Amplía únicamente los orígenes permitidos de `Referer`, como excepción explícita a los dominios del sitio anteriores. No concede permisos adicionales de `Origin`, URL multimedia, navegación de documentos ni cookies, y no es válido para `imageNetwork` o medios de navegador.
 - Las respuestas se limitan en tamaño mientras llegan y se vuelve a comprobar su dirección final: listas de hasta 2 MiB, segmentos de hasta 32 MiB y claves AES-128 de exactamente 16 bytes. Se rechazan respuestas demasiado grandes o vacías y direcciones no permitidas.
@@ -428,11 +435,13 @@ Devuelve `[{ quality: 1080, label: '1080P', url, headers?, format?, preferred?, 
 - Los vídeos con varios episodios devuelven `[{ id, title }]` en orden de reproducción en `detail(id).chapters`; cada `id` debe ser estable, nunca una calidad ni una URL temporal. La app usa el mismo ID para elegir episodios, guardar el progreso, descargar y reanudar, y llama a `videos(id, episodeId)` para cada episodio. Los vídeos sueltos usan `singleChapterId`, o `'_'` si no existe.
 - Sin `format`, reproducción y descarga tratan el enlace como MP4 directo. HLS debe devolver `format: 'hls'` y declarar el permiso `media`.
 - `type: 'video', category: 'live'` identifica directos públicos en 3D con tarjetas solo de imagen. `videos()` devuelve el HLS de la sala pública actual; no inventes resultados reproducibles para salas privadas, de pago o desconectadas. Se usan listas móviles sin progreso VOD ni descargas. La grabación requiere una acción explícita y solo guarda segmentos posteriores a la ventana inicial. Termina al detenerla o salir de la aplicación, sin reanudarse al reiniciar. Una sesión independiente y una tarea en segundo plano validan y descifran cada segmento y guardan una lista local completa. Al reconectar se resuelve de nuevo el medio; los cambios de codificación y las grabaciones largas pueden crear nuevas partes. Se conservan los datos guardados si falla. Solo se admite MPEG-TS multiplexado; MAP/fMP4, PART de baja latencia, BYTERANGE y GAP no se admiten.
-- VOD requiere listas MPEG-TS o fMP4 completas y continuas con `#EXT-X-ENDLIST`. fMP4 admite un solo segmento de inicialización `#EXT-X-MAP` antes de los medios, sin cambios ni rangos de bytes. Se autorizan, validan y reescriben localmente ambos tipos de segmento; la reproducción sin conexión y la exportación conservan la inicialización. Los directos siguen usando MPEG-TS con listas móviles y discontinuidades. Ambos descifran `METHOD=AES-128`, `KEYFORMAT=identity` con CBC/PKCS7 y claves de 16 bytes. El IV de los medios es explícito o derivado de la secuencia; la inicialización cifrada exige un IV explícito. Las claves permanecen en la memoria de la sesión. No se admiten SAMPLE-AES, otros KEYFORMAT, BYTERANGE ni GAP; VOD tampoco admite discontinuidades. Se elimina `#EXT-X-TOKEN`.
+- VOD requiere listas MPEG-TS o fMP4 completas con `#EXT-X-ENDLIST`. fMP4 admite un solo segmento de inicialización `#EXT-X-MAP` antes de los medios, sin cambios ni rangos de bytes. Se autorizan, validan y reescriben localmente ambos tipos de segmento; la reproducción sin conexión y la exportación conservan la inicialización. Tanto VOD como directos admiten `#EXT-X-DISCONTINUITY`: la reproducción nativa reconstruye el contexto de remux y el segmento de inicialización por época. Ambos descifran `METHOD=AES-128`, `KEYFORMAT=identity` con CBC/PKCS7 y claves de 16 bytes. El IV de los medios es explícito o derivado de la secuencia; la inicialización cifrada exige un IV explícito. Las claves permanecen en la memoria de la sesión. No se admiten SAMPLE-AES, otros KEYFORMAT, BYTERANGE ni GAP. Se elimina `#EXT-X-TOKEN`.
 - Las listas HLS y los segmentos MPEG-TS admiten envolturas PNG `roUd` (sin compresión o con zlib). Se extraen antes de analizar, validar o descifrar, con límites de 2 MiB por lista y 32 MiB por segmento extraído. Los plugins siguen devolviendo `format: 'hls'` sin permisos adicionales.
-- La reproducción usa un puerto aleatorio ligado a `127.0.0.1` y un token aleatorio, y sirve bajo demanda segmentos verificados desde un registro limitado de URL; cerrar la sesión cancela las solicitudes. Las descargas HLS sin conexión solo funcionan en Android por ahora: cada segmento se verifica y se guarda su SHA-256, se pueden reanudar y cancelar, y Media3 crea al final un MP4; solo los archivos completos llegan a la biblioteca sin conexión. fMP4 conserva la inicialización y los medios en orden, sin conversión TS mediante Media3.
+- La reproducción usa un puerto aleatorio ligado a `127.0.0.1` y un token aleatorio, y sirve bajo demanda segmentos verificados desde un registro limitado de URL; cerrar la sesión cancela las solicitudes. Las descargas nativas sin conexión verifican cada segmento, guardan su SHA-256, admiten reanudación y cancelación y empaquetan MPEG-TS de una sola pista en fMP4 con índice `sidx` para permitir búsquedas; si `#EXT-X-DISCONTINUITY` cambia la inicialización de forma incompatible, guardan una lista `.m3u8` local descifrada con segmentos TS. fMP4 conserva la inicialización y los medios en orden, y solo los archivos completos llegan a la biblioteca sin conexión.
 
 ### Novelas: `textChapter`
+
+En Web, macOS, Linux y Windows, las fuentes mixtas pueden conservar su tipo y ofrecer novelas con `mediaKind: 'novel'` y `textChapter`. Los ID deben ser únicos entre medios. El campo opcional `characterCount` indica el número de caracteres como entero no negativo. Una obra puede desactivar las interacciones con `interactionAvailable: false` y las recomendaciones remotas con `relatedAvailable: false` sin perder los grupos estáticos. Una sección u opción de búsqueda puede desactivar el álbum con `albumAvailable: false`. Si se omiten estos campos se usan las capacidades de la fuente. Pixiv solo habilita las listas, los filtros, los enlaces y la lectura de novelas cuando el cliente declara `Park.__native.mixedNovel === true`.
 
 Los plugins de novelas declaran `type: 'novel', category: 'novel'`; implementar `textChapter` exporta `capabilities.textChapter: true`. Listas y detalles indican `mediaKind: 'novel'` y `language: 'zh'` o `'en'`. Sin portada real, devuelve `cover: ''` y la app mostrará una portada de texto en lugar de pedir una imagen inventada.
 
@@ -658,6 +667,7 @@ Un repositorio es un solo `index.json` en cualquier alojamiento estático. Los u
 ### Versiones y reglas de actualización
 
 - Los plugins deben declarar minAppVersion (por ejemplo, 0.9.2), coincidente con el índice oficial. El apiVersion actual es 2 y requiere HentaiPark 0.9.2 o posterior. Las actualizaciones y las instalaciones por URL comprueban la compatibilidad antes de sustituir el plugin; si no es compatible, se conserva el instalado. Los avisos automáticos separan las actualizaciones compatibles de las que requieren una app más reciente. Ignorar esta versión solo silencia las versiones de la app o de los plugins indicadas, persiste tras reiniciar y no afecta a las comprobaciones manuales.
+- `minAppVersion <= appVersion < maxAppVersion`. Aumenta la versión mínima solo cuando sea imprescindible una función nueva del entorno de ejecución. Las versiones antiguas pueden ignorar las declaraciones de dominios y diagnóstico. Si se alcanza el límite superior o la API difiere, indica el motivo sin sugerir que actualizar la aplicación resolverá el problema.
 
 - Las versiones son tres enteros no negativos separados por puntos y sin ceros a la izquierda (p. ej. `0.0.1`), comparados numéricamente por partes; se rechazan partes de menos o de más y sufijos de prelanzamiento.
 - Las actualizaciones oficiales deben aportar el `sha256` del texto UTF-8 del script (sin recortar espacios ni convertir saltos de línea), y la `key` y la `version` del script deben coincidir con el índice; `apiVersion` debe ser exactamente la del entorno de la app o se rechaza la actualización.
@@ -712,7 +722,7 @@ node tools/publish_sources.mjs --commit '<SHA>' --channel metadata --output '<�
 
 Implementar `comments` exporta automáticamente `capabilities.comments`; `resolveContentLink` y `searchLink` exportan las capacidades correspondientes. Declare solo lecturas verificadas. Esta interfaz no publica comentarios ni respuestas, vota ni denuncia contenido.
 
-Las implementaciones oficiales de comentarios incluyen Reddit, myfans, Fansly, GalgameX, XVideos, Pornhub Shorties, PicACG, SpankBang, X / Twitter y Telegram; la lectura sigue sujeta a los permisos del sitio original. X / Twitter y Telegram requieren iniciar sesión; Telegram admite publicaciones con debates habilitados. Conserva el enlace exacto al comentario original para los adjuntos que no puedan mostrarse directamente.
+Las implementaciones oficiales de comentarios incluyen Reddit, MRDS, myfans, Fansly, GalgameX, XVideos, Pornhub Shorties, PicACG, SpankBang, X / Twitter y Telegram; la lectura sigue sujeta a los permisos del sitio original. X / Twitter y Telegram requieren iniciar sesión; Telegram admite publicaciones con debates habilitados. Conserva el enlace exacto al comentario original para los adjuntos que no puedan mostrarse directamente.
 
 ```js
 // WorkItem / WorkDetail / SubscriptionPost: { ..., commentsAvailable?: boolean }
@@ -727,6 +737,10 @@ resolveContentLink(url) // null | {type: 'work', id} | {type: 'search', url} | {
 searchLink(url, request) // WorkPage
 ```
 
+Pixiv registra `searchAuthors` y `searchLink` y activa los enlaces de autor solo si el entorno (Web, macOS, Linux o Windows) ofrece `Park.__native.authorSearch === true`. Usa `{keyword, page}` para obtener candidatos o `{url}` para un autor y sus pestañas. Los autores se identifican por su ID en el sitio y se gestionan aparte de las obras. Los avatares usan la autorización de sesión.
+
+`searchAuthors({keyword, page} | {url}) → {items: [{id, name, url, avatar?}], hasNext, total?, tabs?: [{label, url}], selected?}`
+
 - El campo opcional de nivel superior `commentsAvailable?: boolean` de `WorkItem`, `WorkDetail` y `SubscriptionPost` indica si la obra tiene comentarios habilitados. El booleano estricto `false` oculta la entrada; `true` sigue requiriendo `capabilities.comments` de la fuente. Un valor omitido o no booleano indica un estado desconocido, por lo que la capacidad de la fuente determina su visibilidad. Un recuento de 0 no significa que estén desactivados. Si durante la lectura se descubre que la publicación original desactivó los comentarios, lanza `UNSUPPORTED` en lugar de ocultar ese estado con una lista vacía.
 - `workId` identifica la obra en la fuente; `context` conserva la página original, el episodio o la clasificación. Separe los comentarios por obra y episodio.
 - `id` es una cadena estable y no vacía de la fuente. `author.name` puede estar vacío; no invente nombres. El cuerpo necesita texto no vacío o una imagen válida; conserve los comentarios que solo contienen imágenes. `date` conserva el texto original o la hora ISO. `likes` y `replyCount` no son negativos, `rating` va de 0 a 5 y `spoiler` marca revelaciones.
@@ -737,6 +751,12 @@ searchLink(url, request) // WorkPage
 `Park.comments.html(html, baseUrl)` crea fragmentos seguros conservando texto, saltos, enlaces, imágenes y citas, y elimina contenido ejecutable. `Park.comments.text(text)` separa las URL HTTP(S) explícitas del texto. `Park.comments.url(value, baseUrl)` devuelve una URL HTTP(S) válida o null. Las URL de avatar, perfil y cuerpo no contienen userinfo. El marco muestra datos estructurados y nunca ejecuta HTML del sitio. El complemento analiza los campos propios del sitio y usa `this.http` para las solicitudes.
 
 `resolveContentLink` reconoce hosts exactos, rutas y parámetros verificados; devuelve null para destinos ajenos. Use `type: 'work'` para obras, `type: 'search'` para búsquedas originales y, opcionalmente, `type: 'external'` para otras páginas seguras. Los perfiles, anclas de comentarios, fechas, números de comentario y marcas de reproducción no son obras. `searchLink` recibe la URL original completa y devuelve WorkPage conservando palabras clave, filtros, categorías y paginación. No extraiga solo palabras clave descartando otros parámetros ni acceda a puntos de escritura. Los enlaces no reconocidos mantienen la opción de abrir la página original.
+
+## Comentarios sincronizados de solo lectura
+
+`capabilities.danmaku` · `danmaku(workId, {episodeId, context})` → `{items: [{id, time, text, likes?}]}`
+
+El reproductor integrado solo solicita los mensajes por obra y episodio cuando se activan. El tiempo se mide en segundos desde el inicio del episodio. Devuelve hasta 10 000 mensajes con identificadores de texto estables y texto plano de hasta 256 unidades UTF-16. Si falla la lectura, lanza un error. El cliente ordena por tiempo, elimina duplicados y muestra hasta cuatro mensajes a la vez.
 
 ## Chat en directo de solo lectura
 
@@ -774,7 +794,7 @@ liveChatEvent(state, event) {
 - Respete el uso del sitio: `images` admite una URL o `{url, thumbnail?}`. `url` es la imagen grande del visor; `thumbnail` es la miniatura de la cuadrícula. Sin tamaños separados se reutiliza la misma URL. Elimine duplicados por URL grande y conserve su miniatura, hasta 100 entradas. Ambas URL usan la misma validación HTTPS. Las portadas de lista y detalle siguen al sitio; no adivine archivos ni evada restricciones de membresía. Los objetos de imagen requieren la aplicación 0.11.0 o posterior.
 - `metadataMagnets(id)` devuelve hasta 500 entradas `{url, name, size?, date?, tags?: string[]}`. Solo acepta `magnet:?xt=urn:btih:...` válido y elimina duplicados por hash. Información y magnets cargan y reintentan por separado; cambiar o cerrar cancela solicitudes antiguas. Copiar y abrir externamente requiere una acción del usuario. La búsqueda JAV usa el código real.
 
-`browseLayout: 'list'` o `'grid'` controla la navegación, categorías, resultados filtrados y búsqueda del sitio. Las novelas usan listas de texto; artículos y publicaciones conservan su presentación, y las carpetas de audio su jerarquía real. Inicio y páginas de categorías generales siempre usan tarjetas e iconos de contenido cuando falta una portada.
+`browseLayout: 'list'` o `'grid'` controla la navegación, categorías, resultados filtrados y búsqueda del sitio. Las novelas usan listas de texto; artículos y publicaciones conservan su presentación, y las carpetas de audio su jerarquía real. El inicio y las páginas de categorías generales muestran una fila horizontal por sitio. Si falta la portada, las novelas muestran una cubierta tipográfica, el audio una tarjeta compacta y el resto un icono de contenido.
 
 
 Lee acciones de formularios, campos ocultos, paginación y redirecciones del sitio sin listas fijas de rutas, campos o parámetros. Los encabezados nativos usan `requestHeaders: {'x-cdn-auth': {scope: 'playback-origin'}}` y solo se envían a recursos autorizados del origen de reproducción actual, sin limitar extensiones.
@@ -784,3 +804,28 @@ Lee acciones de formularios, campos ocultos, paginación y redirecciones del sit
 Una fuente de taberna declara `type: 'tavern', category: 'tavern'` y usa `mediaKind: 'tavern'` y `tavernKind: 'character' | 'lorebook'` en sus elementos. `tavernAsset(id)` publica esa capacidad: devuelve el JSON completo como `{kind, format: 'json', data}`, o un PNG con metadatos de tarjeta como `{kind: 'character', format: 'png', url}`. La URL y cada redirección deben usar HTTPS público sin credenciales dentro de los dominios declarados; límite: 12 MiB. No devuelvas una imagen que solo sea portada ni ejecutes scripts externos.
 
 Los clientes que usan el servicio compartido de Rust y el servidor web también aceptan `{kind: 'character', format: 'charx', url}`. Guardan el archivo `card.json` de la raíz como ficha JSON. El archivo comprimido se guarda en un archivo temporal de hasta 192 MiB. La ficha extraída tiene un límite de 12 MiB.
+
+## Prioridad de dominios y diagnóstico de sitios
+
+Los complementos oficiales declaran estos campos al registrarse. Los antiguos solo prueban la entrada HTTPS existente. Cada clave estable identifica un origen permitido por `domains`. Usa `this.network.origin` y evita cambiarlo si `this.network.pinned` está activo. La regla `auto` selecciona lecturas compatibles.
+
+```js
+({
+  domains: ['example.com'],
+  network: {
+    purpose: 'browse', fallback: 'manual',
+    endpoints: [
+      {key: 'main', origin: 'https://example.com'},
+      {key: 'east', origin: 'https://east.example.com', diagnostics: {exclude: ['search']}}
+    ]
+  },
+  diagnostics: {
+    speed: {method: 'feed', feed: 'recent'},
+    checks: {auto: true, search: {samples: ['workCode', 'tag', 'author', 'title']}, comments: false}
+  }
+})
+```
+
+Guarda la prioridad de los dominios en los ajustes del sitio o restaura el orden inicial. Para uno o varios sitios activos, una sola acción mide el tiempo de respuesta y comprueba las páginas compatibles en todos los dominios declarados. Puedes cancelar la prueba o repetirla en los sitios con errores. La prueba completa consume más datos. Web usa la red del servidor. Obtener una URL no confirma la reproducción. Las pruebas no cambian el orden, desactivan sitios ni suben imágenes automáticamente.
+
+Con `account.required` se consulta primero `account.status()`. Sin credenciales se omite la prueba. Si son inválidas se solicita iniciar sesión de nuevo. Una sesión válida permite continuar. Devuelve `verified:false` si la verificación está pendiente. Los errores de red se distinguen y no hay registro ni inicio de sesión automático.

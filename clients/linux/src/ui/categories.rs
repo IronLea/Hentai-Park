@@ -11,6 +11,7 @@ pub(super) fn open(shell: Rc<Shell>, work: Option<Identity>) {
     bar.append(&name);
     let list = column(8);
     let (s, p, out, selection) = (shell.clone(), page.clone(), list.clone(), work.clone());
+    let input = name.clone();
     let create_btn = button(&shell.tr("新建"), move || {
         let (s, p, out, selection, name) = (
             s.clone(),
@@ -41,6 +42,19 @@ pub(super) fn open(shell: Rc<Shell>, work: Option<Identity>) {
             },
         );
     });
+    create_btn.set_sensitive(false);
+    let create = create_btn.downgrade();
+    input.connect_changed(move |field| {
+        if let Some(create) = create.upgrade() {
+            create.set_sensitive(!field.text().trim().is_empty());
+        }
+    });
+    let create = create_btn.downgrade();
+    input.connect_activate(move |_| {
+        if let Some(create) = create.upgrade().filter(|b| b.is_sensitive()) {
+            create.emit_clicked();
+        }
+    });
     create_btn.add_css_class("suggested-action");
     bar.append(&create_btn);
     page.body.append(&bar);
@@ -51,7 +65,9 @@ pub(super) fn open(shell: Rc<Shell>, work: Option<Identity>) {
 fn render(shell: Rc<Shell>, page: Page, list: gtk::Box, work: Option<Identity>) {
     let saved_scroll = page.scroll.vadjustment().value();
     page.scope.cancel();
-    loading(&list, &shell.app);
+    if list.first_child().is_none() {
+        loading(&list, &shell.app);
+    }
     let store = shell.app.store.clone();
     let (source, id) = work.clone().unzip();
     page.scope.clone().run(
@@ -82,35 +98,34 @@ fn render(shell: Rc<Shell>, page: Page, list: gtk::Box, work: Option<Identity>) 
                     let row_box = column(4);
                     row_box.add_css_class("park-list-row");
                     row_box.append(&toggle);
-                    toggle.connect_toggled(move |b| {
-                        let (source, id, store, b, s) = (
-                            source.clone(),
-                            id.clone(),
-                            s.app.store.clone(),
-                            b.clone(),
-                            s.clone(),
-                        );
-                        let (add, remove) = if b.is_active() {
-                            (vec![choice.id], vec![])
-                        } else {
-                            (vec![], vec![choice.id])
-                        };
-                        b.set_sensitive(false);
-                        p.scope.run(
-                            move |_| {
-                                store
-                                    .edit_favorite_categories(source, id, add, remove)
-                                    .map_err(|_| "操作失败，请重试")
-                            },
-                            move |result| {
-                                b.set_sensitive(true);
-                                match result {
-                                    Ok(()) => s.toast(&s.tr("已保存")),
-                                    Err(k) => s.toast(&s.tr(k)),
+                    let (store, button) = (s.app.store.clone(), toggle.downgrade());
+                    let save = p.scope.choice(
+                        choice.selected,
+                        move |selected, _| {
+                            let (add, remove) = if selected {
+                                (vec![choice.id], vec![])
+                            } else {
+                                (vec![], vec![choice.id])
+                            };
+                            store
+                                .edit_favorite_categories(source.clone(), id.clone(), add, remove)
+                                .map_err(|_| "操作失败，请重试")
+                        },
+                        move |saved, result| {
+                            if let Err(e) = result {
+                                if let Some(b) = button.upgrade() {
+                                    b.set_active(saved);
                                 }
-                            },
-                        );
-                    });
+                                s.toast(&s.tr(e));
+                            } else {
+                                s.toast(&s.tr("已保存"));
+                            }
+                            if let Some(library) = s.library.borrow().upgrade() {
+                                library.reload();
+                            }
+                        },
+                    );
+                    toggle.connect_toggled(move |b| save(b.is_active()));
                     list.append(&row_box);
                 } else {
                     let card = column(8);
@@ -247,10 +262,25 @@ fn open_category_works(shell: Rc<Shell>, name: String) {
                 .build();
             let mut cover_jobs = Vec::new();
             let data_saving = s.app.data_saving();
+            let mut playback = std::collections::HashMap::<String, browse::ShortList>::new();
+            for (work, _, stored) in &works {
+                if matches!(work.content_domain.as_deref(), Some("shortvideo" | "aiDrama")) {
+                    let mut item = if stored.is_object() { stored.clone() } else { json!({}) };
+                    item["id"] = json!(work.work_id);
+                    item["title"] = json!(work.title);
+                    playback.entry(work.source.clone()).or_default().borrow_mut().0.push(item);
+                }
+            }
             for (work, cover, stored) in works {
                 let card = column(6);
                 let domain = work.content_domain.as_deref().unwrap_or("");
-                if !cover.is_empty() && !data_saving {
+                let book = work.media == "novel"
+                    && cover.is_empty()
+                    && stored["coverBlurred"] != true
+                    && !s.app.pref_bool("blurCovers");
+                if book {
+                    card.append(&browse::covers::library_jacket(&work, &stored, 176, 240));
+                } else if !cover.is_empty() && !data_saving {
                     let pic = gtk::Picture::new();
                     pic.set_size_request(176, 240);
                     pic.set_can_shrink(true);
@@ -261,13 +291,15 @@ fn open_category_works(shell: Rc<Shell>, name: String) {
                 } else {
                     card.append(&make_cover_placeholder(176, 240, domain, &work.media));
                 }
-                let title = label(&work.title);
-                title.add_css_class("park-card-title");
-                title.set_lines(2);
-                title.set_ellipsize(gtk::pango::EllipsizeMode::End);
-                title.set_width_chars(16);
-                title.set_max_width_chars(22);
-                card.append(&title);
+                if !book {
+                    let title = label(&work.title);
+                    title.add_css_class("park-card-title");
+                    title.set_lines(if work.media == "game" { 3 } else { 2 });
+                    title.set_ellipsize(gtk::pango::EllipsizeMode::End);
+                    title.set_width_chars(16);
+                    title.set_max_width_chars(22);
+                    card.append(&title);
+                }
                 let meta = label(&work.source);
                 meta.add_css_class("park-card-meta");
                 card.append(&meta);
@@ -279,7 +311,18 @@ fn open_category_works(shell: Rc<Shell>, name: String) {
                     let s2 = s.clone();
                     let src = work.source.clone();
                     let wid = work.work_id.clone();
-                    Rc::new(move || browse::stored(s2.clone(), &src, &wid))
+                    let feed = playback.get(&src).cloned();
+                    let site = Rc::new(json!({"key":src,"category":domain}));
+                    Rc::new(move || {
+                        if let Some(feed) = &feed {
+                            let item = feed.borrow().0.iter().find(|row| row["id"] == wid).cloned();
+                            if let Some(item) = item {
+                                browse::open_from_list(s2.clone(), site.clone(), item, feed.clone());
+                                return;
+                            }
+                        }
+                        browse::stored(s2.clone(), &src, &wid)
+                    })
                 };
                 {
                     let f = open_action.clone();
@@ -328,11 +371,14 @@ fn change(
         list.clone(),
         shell.app.store.clone(),
     );
-    list.set_sensitive(false);
+    if !list.can_target() {
+        return;
+    }
+    list.set_can_target(false);
     page.scope.run(
         move |_| op(store).map_err(|_| "操作失败，请重试"),
         move |v| {
-            out.set_sensitive(true);
+            out.set_can_target(true);
             match v {
                 Ok(()) => {
                     s.toast(&s.tr("已保存"));

@@ -102,14 +102,15 @@ Park.register({
   "key": "soop_shortvideo",
   "name": "SOOP 短视频",
   "description": "韩国性感舞蹈与比基尼短视频，按原站标签筛选",
-  version: '0.0.8', minAppVersion: '0.13.6',
+  version: '0.0.10', minAppVersion: '0.13.6',
   "type": "video",
   "category": "shortvideo",
   "FILE_TYPE": "CATCH"
 ,
   color: '#0569FF', language: 'ko',
   homepage: 'https://vod.sooplive.co.kr/', domains: ['sooplive.co.kr', 'sooplive.com'],
-  network: {mode: 'auto', origin: 'https://vod.sooplive.co.kr', vpnHint: true},
+  diagnostics: {checks: {auto: true}},
+  network: {endpoints: [{key: 'primary', origin: 'https://vod.sooplive.co.kr'}], mode: 'auto', origin: 'https://vod.sooplive.co.kr', vpnHint: true},
   imageHeaders: {Referer: 'https://vod.sooplive.co.kr/'},
   media: {mode: 'native', scope: 'session', origin: 'https://vod.sooplive.co.kr'},
   idPattern: '^[1-9]\\d{0,11}$',
@@ -167,16 +168,19 @@ Park.register({
   async feed(key, req = {}) {
     const queries = {sexyDance: '섹시댄스', bikini: '비키니', lingerie: '란제리'};
     if (!Object.prototype.hasOwnProperty.call(queries, key)) throw Park.error('CONFIG', '未知视频列表');
-    // 原站无对应主题推荐页，使用真实视频搜索按观看人数排序。
-    return this.search({...req, keyword: queries[key]});
+    // 主题栏目使用原站标签搜索，避免关键词命中标题却没有对应标签。
+    return this.vodList({...req, keyword: queries[key]}, true);
   },
   async search(req = {}) {
+    return this.vodList(req, false);
+  },
+  async vodList(req, byTag) {
     const page = Math.max(1, Math.floor(Number(req.page) || 1)), keyword = String(req.keyword || '').trim();
     if (!keyword) return {items: [], page, hasNext: false};
     const data = await this.json('https://sch.sooplive.co.kr/api.php', {params: {
       l: 'DF', m: 'vodSearch', w: 'webk', isMobile: 0, szType: 'json', c: 'UTF-8', v: '5.0',
-      tab: 'vod', isHashSearch: 0, szKeyword: keyword, szFileType: this.FILE_TYPE,
-      szTerm: '1year', nPageNo: page, nListCnt: 30, location: 'total_search', szOrder: 'view_cnt',
+      tab: 'vod', isHashSearch: byTag ? 1 : 0, szKeyword: keyword, szFileType: this.FILE_TYPE,
+      szTerm: '1year', nPageNo: page, nListCnt: byTag ? 60 : 30, location: 'total_search', szOrder: 'view_cnt',
     }});
     if (Number(data?.RESULT) !== 1 || !Array.isArray(data.DATA) || typeof data.HAS_MORE_LIST !== 'boolean' ||
         data.DATA.some(row => !row || !row.title_no || !row.title || typeof row.file_type !== 'string')) {

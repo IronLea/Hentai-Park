@@ -6,7 +6,7 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import { TextDecoder as HostTextDecoder, TextEncoder as HostTextEncoder } from 'node:util';
 import { cryptoOperation } from './crypto.js';
 import { fileURLToPath } from 'node:url';
-import { CAPABILITY_NAMES, operationCapability } from '@hentai-park/source-contract';
+import { CAPABILITY_NAMES, operationCapability, sourceContract } from '@hentai-park/source-contract';
 import { normalizeRuntimeManifest, legacyInvocation, normalizePluginError } from '@hentai-park/source-runtime';
 import type { PluginManifest } from '@hentai-park/source-contract';
 
@@ -93,8 +93,14 @@ function callGlobalJson(fnHandle: QuickJSHandle, ...args: string[]): string | un
 }
 
 function installNativePrimitives() {
+  // QuickJS 的字符串桥遇到 NUL 会截断。二进制串和解码后的文本用 JSON 转义传递。
+  function readString(handle: QuickJSHandle): string {
+    const value: unknown = JSON.parse(context.getString(handle));
+    if (typeof value !== 'string') throw new TypeError('Expected a string');
+    return value;
+  }
   const btoaFn = context.newFunction('__hostBtoa', (inputHandle) => {
-    const str = context.getString(inputHandle);
+    const str = readString(inputHandle);
     for (let i = 0; i < str.length; i++) {
       if (str.charCodeAt(i) > 0xff) {
         throw new Error('InvalidCharacterError: The string to be encoded contains characters outside of the Latin1 range.');
@@ -110,7 +116,7 @@ function installNativePrimitives() {
     if (str.length % 4 === 1 || /[^+/0-9A-Za-z=]/.test(str)) {
       throw new Error('InvalidCharacterError: The string to be decoded is not correctly encoded.');
     }
-    return context.newString(Buffer.from(str, 'base64').toString('latin1'));
+    return context.newString(JSON.stringify(Buffer.from(str, 'base64').toString('latin1')));
   });
   context.setProp(context.global, '__hostAtob', atobFn);
   atobFn.dispose();
@@ -125,7 +131,7 @@ function installNativePrimitives() {
       ignoreBOM: Boolean(flags & 2),
     });
     const bytes = base64 ? Buffer.from(base64, 'base64') : Buffer.alloc(0);
-    return context.newString(decoder.decode(bytes));
+    return context.newString(JSON.stringify(decoder.decode(bytes)));
   });
   context.setProp(context.global, '__hostTextDecode', decodeFn);
   decodeFn.dispose();
@@ -139,7 +145,7 @@ function installNativePrimitives() {
   verifyLabelFn.dispose();
 
   const encodeFn = context.newFunction('__hostTextEncode', (strHandle) => {
-    const str = context.getString(strHandle);
+    const str = readString(strHandle);
     return context.newString(Buffer.from(hostEncoder.encode(str)).toString('base64'));
   });
   context.setProp(context.global, '__hostTextEncode', encodeFn);
@@ -189,6 +195,7 @@ function send(message: unknown) {
 }
 
 let manifest: PluginManifest;
+let unsupportedApi: number | undefined;
 let loaded: Promise<void>;
 const network = new Map<string, { bridgeId: string; invocationId?: string }>();
 let stopped = false;
@@ -205,8 +212,8 @@ async function load() {
 
   installNativePrimitives();
   run(
-    `globalThis.btoa = s => __hostBtoa(String(s));
-    globalThis.atob = s => __hostAtob(String(s));
+    `globalThis.btoa = s => __hostBtoa(JSON.stringify(String(s)));
+    globalThis.atob = s => JSON.parse(__hostAtob(String(s)));
     function __bytesToB64(input) {
       if (!input) return '';
       const u8 = ArrayBuffer.isView(input)
@@ -220,11 +227,11 @@ async function load() {
       for (let i = 0; i < u8.length; i += step) {
         bin += String.fromCharCode.apply(null, u8.subarray(i, i + step));
       }
-      return __hostBtoa(bin);
+      return btoa(bin);
     }
     function __b64ToBytes(b64) {
       if (!b64) return new Uint8Array(0);
-      const bin = __hostAtob(b64);
+      const bin = atob(b64);
       const out = new Uint8Array(bin.length);
       for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
       return out;
@@ -238,13 +245,13 @@ async function load() {
       decode(input) {
         if (input === undefined) return '';
         const flags = (this.fatal ? 1 : 0) | (this.ignoreBOM ? 2 : 0);
-        return __hostTextDecode(this.encoding, __bytesToB64(input), flags);
+        return JSON.parse(__hostTextDecode(this.encoding, __bytesToB64(input), flags));
       }
     };
     globalThis.TextEncoder = class TextEncoder {
       get encoding() { return 'utf-8'; }
       encode(input = '') {
-        return __b64ToBytes(__hostTextEncode(String(input)));
+        return __b64ToBytes(__hostTextEncode(JSON.stringify(String(input))));
       }
     };
     if (!globalThis.crypto) {
@@ -300,17 +307,18 @@ async function load() {
           await globalThis.__setupPromise;
           const result = globalThis.__modern && !p.special
             ? { ok: true, value: await __definition[p.method].call(__definition, p.rawParams) }
-            : await Park.invoke(p.manifestKey, p.pathName, p.args, p.id);
+            : await Park.__invokeEncoded(p.manifestKey, p.pathName, p.args, p.id);
           if (!result.ok) throw result.error;
           await __definition.store?.flush?.();
           if (p.account && (p.operation === 'login' || p.operation === 'enableManaged')) {
-            const status = await Park.invoke(p.manifestKey, 'account.status', [], p.id);
+            const status = await Park.__invokeEncoded(p.manifestKey, 'account.status', [], p.id);
             if (!status.ok) throw status.error;
-            return status.value;
+            return { encoded: status.json };
           }
-          return p.account && p.operation === 'logout' ? { loggedIn: false } : result.value;
+          if (p.account && p.operation === 'logout') return { result: { loggedIn: false } };
+          return Object.hasOwn(result, 'json') ? { encoded: result.json } : { result: result.value };
         }).then(
-          result => __bridge.results.set(p.id, { id: p.id, result }),
+          result => __bridge.results.set(p.id, { id: p.id, ...result }),
           error => __bridge.results.set(p.id, {
             id: p.id,
             error: {
@@ -353,7 +361,10 @@ async function load() {
   run(polyfill, 'polyfills.js');
   run(await fs.readFile(runtimePath, 'utf8'), 'park_runtime.js');
   run(
+    // Web 宿主支持独立作者目录，插件在注册时决定是否导出相应方法。
     `Park.__native = Object.freeze({
+      authorSearch: true,
+      mixedNovel: true,
       request: args => __call('request', args),
       chatRequest: args => __call('chatRequest', args),
       crypto: (op, args) => __call('crypto', { op, args }),
@@ -382,6 +393,12 @@ async function load() {
   const raw = read<Record<string, unknown>>(
     '({...Park.manifest(__definition.key),account:__definition.account?{...Park.manifest(__definition.key).account,registerUrl:__definition.account.registerUrl}:null,navigationDomains:__definition.navigationDomains,frameDomains:__definition.frameDomains})',
   );
+  if (typeof raw.apiVersion === 'number' && Number.isInteger(raw.apiVersion) &&
+      raw.apiVersion > 0 && raw.apiVersion !== sourceContract.apiVersion) {
+    // Report only the unsupported protocol. Never prepare this script for execution.
+    unsupportedApi = raw.apiVersion;
+    return;
+  }
   const declared = read<Record<string, unknown>>('__definition.capabilities || {}');
   const available = read<Record<string, boolean>>(
     `Object.fromEntries(${JSON.stringify(CAPABILITY_NAMES)}.map(k=>[k,typeof __definition[k]==='function']))`,
@@ -451,11 +468,14 @@ function drain() {
 
       jobs();
       const rawResults = callGlobalJson(drainResultsFn) ?? '[]';
-      const results = JSON.parse(rawResults) as Array<{ id: string; result?: unknown; error?: unknown }>;
+      const results = JSON.parse(rawResults) as Array<{ id: string; result?: unknown; encoded?: string; error?: unknown }>;
       for (const result of results) {
         progressed = true;
         if (!abortedInvocations.has(result.id)) {
-          send(result.error ? { id: result.id, error: normalizePluginError(result.error) } : result);
+          if (result.error) send({ id: result.id, error: normalizePluginError(result.error) });
+          else if (typeof result.encoded === 'string') {
+            send({ id: result.id, result: JSON.parse(result.encoded) });
+          } else send(result);
         } else {
           requestDeadlines.delete(result.id);
           abortedInvocations.delete(result.id);
@@ -528,6 +548,11 @@ async function handle(line: string) {
     }
 
     await loaded;
+    if (unsupportedApi !== undefined) {
+      if (msg.method === 'manifest') send({ id: msg.id, result: {apiVersion: unsupportedApi} });
+      else send({ id: msg.id, error: {code: 'INCOMPATIBLE', message: 'unsupported plugin API'} });
+      return;
+    }
 
     if (network.has(msg.id)) {
       const entry = network.get(msg.id)!;
@@ -640,7 +665,7 @@ async function handle(line: string) {
         id: msg.id,
         manifestKey: manifest.key,
         state,
-        special: Boolean(account || reverseResult || filterOptions || method.includes('.')),
+        special: Boolean(method === 'diagnose' || account || reverseResult || filterOptions || method.includes('.')),
         method,
         rawParams: msg.params.params ?? null,
         pathName: invocation.path,

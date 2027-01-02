@@ -49,6 +49,7 @@ import WebKit
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent(
       UUID().uuidString, isDirectory: true)
     private var active = true
+    private var navigationInProgress: WKNavigation?
     private var suspended = false
     func setSuspended(_ value: Bool, _ view: WKWebView) {
       guard active, value != suspended else { return }
@@ -81,10 +82,18 @@ import WebKit
       #endif
       config.preferences.javaScriptCanOpenWindowsAutomatically = false
       config.mediaTypesRequiringUserActionForPlayback = .all
+      SiteProxy.apply(to: config)
       let view = WKWebView(frame: .zero, configuration: config)
       view.navigationDelegate = self
       Task { await prepare(view) }
       return view
+    }
+    private func isGameResource(_ address: String, on origin: URL) -> Bool {
+      guard let resource = URL(string: address), resource.scheme == "https" else { return false }
+      guard resource.user == nil, resource.password == nil else { return false }
+      guard let host = origin.host, resource.host == host else { return false }
+      let port: Int = resource.port ?? 443
+      return port == (origin.port ?? 443)
     }
     private func prepare(_ view: WKWebView) async {
       guard active else { return }
@@ -120,12 +129,35 @@ import WebKit
         view.configuration.userContentController.add(compiled)
         let request = try await verification?.prepare(view, url: url) ?? URLRequest(url: url)
         guard active else { return }
-        view.load(request)
+        if case .game(let game) = policy, let player = game.player() {
+          let movie = game.movie()
+          guard isGameResource(player, on: url), isGameResource(movie, on: url),
+            game.allowsResource(address: player), game.allowsResource(address: movie)
+          else { throw SiteReadError.malformed }
+          let data = try JSONEncoder().encode([player, movie])
+          let args = String(decoding: data, as: UTF8.self).replacingOccurrences(of: "<", with: "\\u003c")
+          navigationInProgress = view.loadHTMLString("""
+            <!doctype html><meta name="viewport" content="width=device-width">
+            <style>html,body,ruffle-player{margin:0;width:100%;height:100%;overflow:hidden}</style>
+            <body><script>
+            const [src,movie]=\(args);
+            window.RufflePlayer={config:{polyfills:false,allowScriptAccess:false,openUrlMode:"deny"}};
+            const script=document.createElement("script");
+            script.onload=async()=>{const player=window.RufflePlayer.newest().createPlayer();
+              document.body.replaceChildren(player);await player.load(movie);player.focus()};
+            script.src=src;document.head.appendChild(script);
+            </script>
+            """, baseURL: url)
+        } else {
+          navigationInProgress = view.load(request)
+        }
+        if navigationInProgress == nil { state(false, true) }
       } catch { if active { state(false, true) } }
     }
     func close(_ view: WKWebView) {
       active = false
-      verification?.close()
+      navigationInProgress = nil
+      verification?.close(view)
       controls?.detach(view)
       view.navigationDelegate = nil
       view.stopLoading()
@@ -154,31 +186,51 @@ import WebKit
         decisionHandler(.allow)
         return
       }
+      if response.isForMainFrame, !(response.response is HTTPURLResponse),
+        case .game(let game) = policy, game.player() != nil,
+        let url = policy.url, response.response.url == url, policy.permits(url),
+        response.response.mimeType == "text/html", response.canShowMIMEType
+      {
+        // The local Ruffle wrapper has no HTTP status.
+        decisionHandler(.allow)
+        return
+      }
       let bad =
         (response.response as? HTTPURLResponse).map { !(200..<400).contains($0.statusCode) } ?? true
       let permit =
         policy.permits(response.response.url, subframe: !response.isForMainFrame)
         && (!bad || verification != nil && (response.response as? HTTPURLResponse)?.value(forHTTPHeaderField: "cf-mitigated") == "challenge")
         && response.canShowMIMEType
-      if !permit && response.isForMainFrame { state(false, true) }
+      if active && !permit && response.isForMainFrame { state(false, true) }
       decisionHandler(permit ? .allow : .cancel)
     }
     func webView(_ view: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+      guard active else { return }
+      navigationInProgress = navigation
+      verification?.navigationStarted()
       controls?.detach(view)
       state(false, false)
     }
     func webView(_ view: WKWebView, didFinish navigation: WKNavigation!) {
-      if active && policy.permits(view.url) { controls?.attach(view) }
-      state(policy.permits(view.url), !policy.permits(view.url))
+      guard active, navigation === navigationInProgress else { return }
+      navigationInProgress = nil
+      let allowed = policy.permits(view.url)
+      if allowed { controls?.attach(view) }
+      state(allowed, !allowed)
     }
     func webView(_ view: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+      guard active, navigation === navigationInProgress else { return }
+      navigationInProgress = nil
       state(false, true)
     }
     func webView(
       _ view: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!,
       withError error: Error
-    ) { state(false, true) }
+    ) { webView(view, didFail: navigation, withError: error) }
     func webViewWebContentProcessDidTerminate(_ view: WKWebView) {
+      guard active else { return }
+      navigationInProgress = nil
+      verification?.navigationStarted()
       controls?.detach(view)
       state(false, true)
     }

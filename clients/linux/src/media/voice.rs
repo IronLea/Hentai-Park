@@ -31,14 +31,30 @@ impl Captions {
         });
         caption.label.set_wrap(true);
         caption.label.set_selectable(true);
-        body.append(&caption.label);
-        let off = app.tr("关闭");
+        caption.label.set_xalign(0.0);
+        caption.label.set_valign(gtk::Align::Center);
+        let caption_scroll = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .vscrollbar_policy(gtk::PolicyType::Automatic)
+            .min_content_height(52)
+            .max_content_height(52)
+            .propagate_natural_height(false)
+            .hexpand(true)
+            .child(&caption.label)
+            .build();
+        let caption_strip = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        caption_strip.add_css_class("park-caption-strip");
+        caption_strip.set_size_request(-1, 56);
+        caption_strip.append(&caption_scroll);
+        let off = app.tr("关");
         let labels: Vec<_> = std::iter::once(off.as_str())
             .chain(tracks.iter().map(|(_, s)| s.as_str()))
             .collect();
         let select = gtk::DropDown::from_strings(&labels);
         select.set_tooltip_text(Some(&app.tr("字幕")));
-        body.append(&select);
+        select.set_valign(gtk::Align::Center);
+        caption_strip.append(&select);
+        body.append(&caption_strip);
         let (app, key, origin) = (app.clone(), key.clone(), origin.clone());
         let owner = Rc::downgrade(&caption);
         select.connect_selected_notify(move |select| {
@@ -93,6 +109,14 @@ impl Captions {
         });
         select.set_selected(1);
         caption
+    }
+
+    pub(super) fn lines(&self) -> Vec<(u64, String)> {
+        self.cues
+            .borrow()
+            .iter()
+            .map(|cue| ((cue.start_ms.max(0) as u64) / 1000, cue.text.clone()))
+            .collect()
     }
 
     fn cancel(&self) {
@@ -237,12 +261,17 @@ fn captions(track: &Value, rows: &[Value]) -> Vec<(String, String)> {
 }
 
 pub fn open_voice(parent: &gtk::ApplicationWindow, app: Rc<App>, source: String, item: Rc<Value>) {
-    let window = child(parent, &text(&item, "title"), 560, 460);
+    let window = child(&app, parent, &text(&item, "title"), 560, 460);
     let data = entries(&item);
     let work = text(&item, "id");
-    let download = gtk::Button::with_label(&app.tr("下载"));
+    let download = gtk::Button::from_icon_name("folder-download-symbolic");
+    let label = app.tr("下载");
+    download.set_tooltip_text(Some(&label));
+    download.update_property(&[gtk::accessible::Property::Label(&label)]);
+    let header = gtk::HeaderBar::new();
+    header.pack_end(&download);
+    window.set_titlebar(Some(&header));
     let root = gtk::Box::new(gtk::Orientation::Vertical, 8);
-    root.append(&download);
     let target = window.downgrade();
     let (s, a) = (source.clone(), app.clone());
     let album = item.clone();
@@ -288,6 +317,10 @@ pub fn open_voice(parent: &gtk::ApplicationWindow, app: Rc<App>, source: String,
 
 fn list(window: &gtk::ApplicationWindow, root: &gtk::Box) -> gtk::Box {
     let list = gtk::Box::new(gtk::Orientation::Vertical, 4);
+    list.set_margin_top(12);
+    list.set_margin_bottom(16);
+    list.set_margin_start(14);
+    list.set_margin_end(14);
     let scroll = gtk::ScrolledWindow::builder()
         .child(&list)
         .vexpand(true)
@@ -303,7 +336,7 @@ pub(super) fn open_bundle(
     key: ChapterKey,
     title: String,
 ) {
-    let window = child(parent, &title, 560, 460);
+    let window = child(&app, parent, &title, 560, 460);
     let root = gtk::Box::new(gtk::Orientation::Vertical, 8);
     let list = list(&window, &root);
     let store = app.store.clone();
@@ -379,10 +412,76 @@ fn render(
     origin: Origin,
     album: Option<Rc<Value>>,
 ) {
+    let filters = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    let form = gtk::DropDown::from_strings(&[
+        &app.tr("全部类型"),
+        &app.tr("音频"),
+        &app.tr("视频"),
+        &app.tr("音画混合"),
+    ]);
+    let language = gtk::DropDown::from_strings(&[
+        &app.tr("语言"),
+        &app.tr("中文配音"),
+        &app.tr("中文字幕"),
+        &app.tr("外语原版"),
+        &app.tr("未标注"),
+    ]);
+    filters.append(&form);
+    filters.append(&language);
+    filters.set_margin_bottom(8);
+    filters.set_visible(!rows.is_empty());
+    list.append(&filters);
+    let mut by_folder: std::collections::HashMap<Option<&str>, Vec<player::Track>> =
+        Default::default();
+    for item in rows
+        .iter()
+        .filter(|v| matches!(v["type"].as_str(), Some("audio" | "video")))
+    {
+        by_folder.entry(item["parent"].as_str()).or_default().push((
+            ChapterKey {
+                source: source.clone(),
+                work_id: work.clone(),
+                chapter_id: text(item, "id"),
+            },
+            text(item, "name"),
+            captions(item, &rows),
+        ));
+    }
+    let albums: std::collections::HashMap<_, _> = by_folder
+        .into_iter()
+        .map(|(key, tracks)| (key, Rc::new(tracks)))
+        .collect();
+    let mut entries = Vec::new();
+    let mixed =
+        rows.iter().any(|n| n["type"] == "video") && rows.iter().any(|n| n["type"] == "audio");
+    let zh: HashSet<_> = rows
+        .iter()
+        .filter(|n| n["type"] == "subtitle" && n["subtitleLanguage"] == "zh")
+        .map(|n| text(n, "id"))
+        .collect();
     for row in &rows {
         let title = text(row, "name");
         let id = text(row, "id");
-        let button = gtk::Button::with_label(&title);
+        let button = gtk::Button::new();
+        button.add_css_class("flat");
+        button.set_tooltip_text(Some(&title));
+        button.update_property(&[gtk::accessible::Property::Label(&title)]);
+        let icon = match row["type"].as_str() {
+            Some("directory") => "folder-symbolic",
+            Some("audio") => "audio-x-generic-symbolic",
+            Some("video") => "video-x-generic-symbolic",
+            Some("image") => "image-x-generic-symbolic",
+            _ => "text-x-generic-symbolic",
+        };
+        let content = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+        content.set_height_request(34);
+        content.append(&gtk::Image::from_icon_name(icon));
+        let label = gtk::Label::new(Some(&title));
+        label.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+        label.set_xalign(0.);
+        label.set_hexpand(true);
+        content.append(&label);
+        button.set_child(Some(&content));
         let (target, a, site, work, origin) = (
             window.downgrade(),
             app.clone(),
@@ -407,9 +506,26 @@ fn render(
                 });
             }
             Some("audio" | "video") => {
+                let tracks = albums
+                    .get(&row["parent"].as_str())
+                    .cloned()
+                    .unwrap_or_default();
                 let subs = captions(row, &rows);
                 button.connect_clicked(move |_| {
                     if let Some(w) = target.upgrade() {
+                        if let Some(index) = tracks
+                            .iter()
+                            .position(|t| t.0.chapter_id == key.chapter_id)
+                        {
+                            player::open_album(
+                                &w,
+                                a.clone(),
+                                origin.clone(),
+                                tracks.clone(),
+                                index,
+                            );
+                            return;
+                        }
                         player::open(
                             &w,
                             a.clone(),
@@ -445,7 +561,12 @@ fn render(
             let line = gtk::Box::new(gtk::Orientation::Horizontal, 4);
             button.set_hexpand(true);
             line.append(&button);
-            let save = gtk::Button::with_label(&app.tr("下载"));
+            let save = gtk::Button::from_icon_name("folder-download-symbolic");
+            save.add_css_class("flat");
+            save.set_width_request(44);
+            let hint = format!("{} · {}", app.tr("下载"), text(row, "name"));
+            save.set_tooltip_text(Some(&hint));
+            save.update_property(&[gtk::accessible::Property::Label(&hint)]);
             let mut node = json!({"id":row["id"],"type":row["type"],"name":row["name"]});
             let ids: Vec<_> = captions(row, &rows).into_iter().map(|(id, _)| id).collect();
             node["subtitleIds"] = json!(ids);
@@ -463,6 +584,50 @@ fn render(
         } else {
             list.append(&button);
         }
+        let mut status = text(row, "voiceLanguageStatus");
+        if status.is_empty() || status == "unknown" {
+            if let Some(a) = album.as_ref() {
+                status = text(a, "voiceLanguageStatus");
+            }
+        }
+        if captions(row, &rows).iter().any(|(id, _)| zh.contains(id)) {
+            status = "chineseSubtitled".into();
+        }
+        let lang = match status.as_str() {
+            "chineseSpoken" => 1,
+            "chineseSubtitled" => 2,
+            "foreignOriginal" => 3,
+            _ => 4,
+        };
+        entries.push((list.last_child().unwrap(), text(row, "type"), lang));
+    }
+    let empty = gtk::Label::new(Some(&app.tr("暂无内容")));
+    empty.set_visible(entries.is_empty());
+    list.append(&empty);
+    let entries = Rc::new(entries);
+    for (select, other, first) in [(&form, &language, true), (&language, &form, false)] {
+        let (entries, second, empty) = (entries.clone(), other.downgrade(), empty.clone());
+        select.connect_selected_notify(move |s| {
+            let Some(t) = second.upgrade() else { return };
+            let (f, l) = if first {
+                (s.selected(), t.selected())
+            } else {
+                (t.selected(), s.selected())
+            };
+            let mut any = false;
+            for (widget, kind, lang) in entries.iter() {
+                let playable = kind == "audio" || kind == "video";
+                let visible = kind == "directory"
+                    || ((f == 0
+                        || f == 1 && kind == "audio"
+                        || f == 2 && kind == "video"
+                        || f == 3 && mixed && playable)
+                        && (l == 0 || playable && l == *lang));
+                widget.set_visible(visible);
+                any |= visible;
+            }
+            empty.set_visible(!any);
+        });
     }
     if list.first_child().is_none() {
         list.append(&gtk::Label::new(Some(&app.tr("暂无内容"))));
@@ -477,7 +642,7 @@ fn preview(
     kind: String,
     origin: Origin,
 ) {
-    let window = child(parent, &title, 540, 540);
+    let window = child(&app, parent, &title, 540, 540);
     let body = gtk::Box::new(gtk::Orientation::Vertical, 4);
     window.set_child(Some(&body));
     mount_preview(&body, app, key, kind, origin);
@@ -607,10 +772,14 @@ fn connect_frames(
     buttons: Vec<gtk::Button>,
 ) {
     let sequence = Rc::new(Sequence {
+        actions: None,
+        works: Default::default(),
+        changed: None,
         app,
         frames: RefCell::new(frames),
         next: RefCell::new(None),
         automatic: false,
+        vertical: false,
     });
     for (index, button) in buttons.into_iter().enumerate() {
         let sequence = sequence.clone();

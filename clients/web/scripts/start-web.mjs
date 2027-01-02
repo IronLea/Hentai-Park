@@ -8,8 +8,9 @@ function fatal() {
 process.once('uncaughtException', fatal);
 process.once('unhandledRejection', fatal);
 
-function startFailed(code) {
+function startFailed(code, detail) {
   writeSync(2, `event=runtime.startFailed code=${code}\n`);
+  if (detail) writeSync(2, `${detail}\n`);
   process.exitCode = 1;
 }
 
@@ -20,7 +21,7 @@ async function start() {
   try {
     runtime = await createRuntime();
   } catch (error) {
-    if (error instanceof SessionConfigError) return startFailed(error.code);
+    if (error instanceof SessionConfigError) return startFailed(error.code, error.detail);
     throw error;
   }
   let address;
@@ -33,8 +34,8 @@ async function start() {
   }
   if (runtime.mode === 'server') {
     const target = runtime.external ? 'WEB_ALLOWED_ORIGIN' : 'the private IP and published port';
-    console.log(`HentaiPark Web is ready. Open ${target} and sign in with AUTH_TOKEN.`);
-    if (runtime.external?.protocol !== 'https:') {
+    console.log(`HentaiPark Web is ready. Open ${target} and sign in with your account or initial credential.`);
+    if (!runtime.origins.length || runtime.origins.some((url) => url.protocol === 'http:')) {
       console.warn('HTTP sends credentials and sessions in cleartext. Use only on a trusted private network.');
     }
   } else {
