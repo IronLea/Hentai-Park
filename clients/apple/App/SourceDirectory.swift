@@ -2647,8 +2647,9 @@ struct DirectoryVisit {
     }
     .parkPageSurface())
     #if os(macOS)
-    return AnyView(surface.libraryPageCommands(search: showsSearchField ? { inputFocused = true } : nil,
-                         refresh: canRefreshResults && !showAuthors ? refreshResults : nil, back: goBack))
+    let searchAction: (() -> Void)? = showsSearchField ? { inputFocused = true } : nil
+    let refreshAction: (() -> Void)? = canRefreshResults && !showAuthors ? refreshResults : nil
+    return AnyView(surface.libraryPageCommands(search: searchAction, refresh: refreshAction, back: goBack))
     #else
     return surface
     #endif
