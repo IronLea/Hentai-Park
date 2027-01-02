@@ -663,24 +663,27 @@ private struct ReverseCropView:View {
     }
   }
 
-  private func makeReverseBody() -> AnyView {
-    AnyView(Group {
-      if let keyword {
-        AggregateSearchPage(session:session,locale:locale,incognito:incognito,tr:tr,back:{self.keyword=nil},initialKeyword:keyword)
-      } else {
-        VStack(alignment:.leading, spacing: 0) {
-          ParkSubpageHeader(title: tr("图片反搜"), backLabel: tr("返回"), back: back) {
-            Button(tr("反搜历史")) { showHistory = true }.parkSecondaryAction()
-          }
-          GeometryReader { proxy in
-            searchBody(wide: proxy.size.width >= 760)
-          }
-        }
-        #if os(macOS)
-        .libraryPageCommands(refresh: canReload ? reloadEngines : nil, back: back)
-        #endif
-      }
+  private func reverseRoot() -> AnyView {
+    if let keyword {
+      return AnyView(AggregateSearchPage(session: session, locale: locale, incognito: incognito,
+        tr: tr, back: { self.keyword = nil }, initialKeyword: keyword))
     }
+    let page = AnyView(VStack(alignment: .leading, spacing: 0) {
+      ParkSubpageHeader(title: tr("图片反搜"), backLabel: tr("返回"), back: back) {
+        Button(tr("反搜历史")) { showHistory = true }.parkSecondaryAction()
+      }
+      GeometryReader { proxy in searchBody(wide: proxy.size.width >= 760) }
+    })
+    #if os(macOS)
+    let refresh: (() -> Void)? = canReload ? { reloadEngines() } : nil
+    return AnyView(page.libraryPageCommands(refresh: refresh, back: { back() }))
+    #else
+    return page
+    #endif
+  }
+
+  private func makeReverseBody() -> AnyView {
+    reverseRoot()
     .task(id: attempt) {
       loadingEngines = true
       do {
@@ -728,7 +731,6 @@ private struct ReverseCropView:View {
     .parkSheet(item:$detail){item in matchView(item.row)}
     .onChange(of:incognito){_ in clearInFlight(); history = []; erase = nil; showHistory = false }
     .onDisappear{clearInFlight()}
-    )
   }
   var body: some View { makeReverseBody() }
   private func clearInFlight() {
