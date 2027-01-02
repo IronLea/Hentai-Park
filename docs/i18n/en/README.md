@@ -104,9 +104,17 @@ Online game saves are excluded from .parkbak. The separate in-game import/export
 
 Use Issues and include the app version, site and steps to reproduce. Redact accounts, cookies, tokens, backups and full signed URLs.
 
-**Please avoid opening issues or pull requests to add or remove plugins in this repository.** Pull requests that add or remove plugins will fail the required merge check. Bug reports and fixes for existing plugins are welcome.
-
 [Log guide](DIAGNOSTICS.md)
+
+## Project priorities and contribution guidelines
+
+- **We no longer accept new sites.** The main repository only maintains existing sites. PRs that add or remove plugins will fail the merge check. Submit new sites to the [third-party plugin repository](https://github.com/sucipnoto5-bit/hentaipark-thirdparty) or maintain them yourself.
+- **AI assistance is welcome. AI attribution is prohibited.** No commit in a PR may list AI as an author, committer or co-author (`Co-authored-by`). Use your personal GitHub account and an email address linked to it.
+- **Maintaining existing features and improving usability come first.** We’re selective about adding navigation options, settings and niche features.
+- **Keep each PR focused on one change.** Leave unrelated refactoring, formatting and features out. For larger changes, consider opening an issue for discussion first.
+- **Take responsibility for your code.** Review and test it before submitting. Describe what changed and share your test results.
+
+See [AGENTS.md](../../../AGENTS.md) and the [development guide](../../DEVELOPMENT.md) for details.
 
 ## Star History
 

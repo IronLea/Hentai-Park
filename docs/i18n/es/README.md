@@ -104,9 +104,17 @@ Las partidas en línea no se incluyen en .parkbak. La importación y exportació
 
 Usa Issues e indica versión, sitio y pasos. Oculta cuentas, cookies, tokens, copias y URL firmadas completas.
 
-**Procura no abrir issues ni pull requests para añadir o eliminar complementos en este repositorio.** Los pull requests que añadan o eliminen complementos no pasarán la comprobación obligatoria para la fusión. Agradecemos los informes de errores y las correcciones de los complementos existentes.
-
 [Guía de registros](DIAGNOSTICS.md)
+
+## Prioridades del proyecto y pautas para contribuir
+
+- **Ya no aceptamos sitios nuevos.** En el repositorio principal solo mantenemos los sitios existentes. Los PR que añadan o eliminen complementos no pasarán la comprobación previa a la fusión. Puedes proponer sitios nuevos en el [repositorio de complementos de terceros](https://github.com/sucipnoto5-bit/hentaipark-thirdparty) o mantenerlos por tu cuenta.
+- **Se permite usar IA para programar, pero se prohíbe atribuirle la autoría.** Ningún commit del PR puede incluir a una IA como autora, responsable del commit o coautora (`Co-authored-by`). Usa tu cuenta personal de GitHub y un correo vinculado a ella.
+- **Priorizamos mantener las funciones actuales y mejorar la experiencia de uso.** Evaluamos con cuidado la incorporación de nuevos accesos, ajustes y funciones de uso minoritario.
+- **Procura que cada PR tenga un solo objetivo.** Evita incluir refactorizaciones, cambios de formato o funciones sin relación con ese objetivo. Para cambios importantes, recomendamos abrir primero un issue para debatirlos.
+- **Responsabilízate del código que envías.** Revísalo y pruébalo antes de enviarlo. Describe los cambios y los resultados de las pruebas.
+
+Consulta [AGENTS.md](../../../AGENTS.md) y la [guía de desarrollo](../../DEVELOPMENT.md) para más detalles.
 
 ## Star History
 
