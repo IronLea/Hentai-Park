@@ -2616,55 +2616,64 @@ struct DirectoryVisit {
   }
   #endif
 
+  private func selectedDirectoryBody(_ target: String) -> AnyView {
+    if referenceDomain != nil {
+      return AnyView(ReferenceDetailPage(session: session, library: library, site: site, id: target, locale: locale,
+        incognito: incognito, domain: referenceDomain, tr: tr) {
+          selected = nil; randomTarget = nil
+        }.id(target))
+    }
+    if site.category == "aiDrama" {
+      let siblings = works.filter { !blockedIDs.contains($0.id) && (!site.previewContent || !hidePreviewItems || !$0.onlyPreviews) }
+      return AnyView(SitePlaybackEntry(session: session, library: library, site: site, workId: target,
+        preview: selected, locale: locale, incognito: incognito, tr: tr, libraryPath: libraryPath,
+        siblings: siblings) { selected = nil; randomTarget = nil }.id(target))
+    }
+    return AnyView(SiteDetails(session: session, library: library, site: site, workId: target,
+      preview: selected, locale: locale, incognito: incognito, tr: tr, libraryPath: libraryPath) {
+        selected = nil; randomTarget = nil
+      }.id(target))
+  }
+
+  private func listingDirectoryBody() -> AnyView {
+    AnyView(VStack(alignment: .leading, spacing: ParkGap.s) {
+      headerBar
+      if showsSearchField {
+        HStack(spacing: 0) {
+          searchField.onAppear {
+            if startInSearch && input.isEmpty && !filterSearch { inputFocused = true }
+          }
+          #if os(macOS)
+          if site.searchAuthors && referenceDomain == nil { authorSearchButton }
+          #endif
+        }
+      }
+      controlsBar
+      if let randomError { Text(tr(randomError)).font(.caption).foregroundStyle(.secondary).padding(.horizontal) }
+      ZStack {
+        if directoryStage != .choosing { GeometryReader { proxy in resultsList(width: proxy.size.width) } }
+        if directoryStage != .closed, let catalog, let channel, let option = channel.directoryOption {
+          categoryDirectory(catalog, feed: channel, option: option)
+            .id(channel.key).opacity(directoryStage == .choosing ? 1 : 0)
+            .allowsHitTesting(directoryStage == .choosing)
+            .accessibilityHidden(directoryStage != .choosing)
+        }
+      }
+    }
+    .parkPageSurface()
+    #if os(macOS)
+    .libraryPageCommands(search: showsSearchField ? { inputFocused = true } : nil,
+                         refresh: canRefreshResults && !showAuthors ? refreshResults : nil, back: goBack)
+    #endif
+    )
+  }
+
   private func makeDirectoryBody() -> AnyView {
     AnyView(Group {
       if let target = selected?.id ?? randomTarget {
-        if referenceDomain != nil {
-          ReferenceDetailPage(session: session, library: library, site: site, id: target, locale:locale, incognito:incognito, domain:referenceDomain, tr: tr) {
-            selected = nil; randomTarget = nil
-          }.id(target)
-        } else if site.category == "aiDrama" {
-          SitePlaybackEntry(session: session, library: library, site: site, workId: target,
-            preview: selected, locale: locale, incognito: incognito, tr: tr, libraryPath: libraryPath,
-            siblings: works.filter { !blockedIDs.contains($0.id) && (!site.previewContent || !hidePreviewItems || !$0.onlyPreviews) }
-          ) { selected = nil; randomTarget = nil }.id(target)
-        } else { SiteDetails(
-          session: session, library: library, site: site, workId: target,
-          preview: selected, locale: locale, incognito: incognito, tr: tr, libraryPath: libraryPath
-        ) { selected = nil; randomTarget = nil }.id(target) }
+        selectedDirectoryBody(target)
       } else {
-        VStack(alignment: .leading, spacing: ParkGap.s) {
-          headerBar
-          if showsSearchField {
-            HStack(spacing: 0) {
-              searchField.onAppear {
-                if startInSearch && input.isEmpty && !filterSearch { inputFocused = true }
-              }
-              #if os(macOS)
-              if site.searchAuthors && referenceDomain == nil { authorSearchButton }
-              #endif
-            }
-          }
-          controlsBar
-          if let randomError { Text(tr(randomError)).font(.caption).foregroundStyle(.secondary).padding(.horizontal) }
-          ZStack {
-            if directoryStage != .choosing {
-              GeometryReader { proxy in resultsList(width: proxy.size.width) }
-            }
-            if directoryStage != .closed, let catalog, let channel, let option = channel.directoryOption {
-              categoryDirectory(catalog, feed: channel, option: option)
-                .id(channel.key)
-                .opacity(directoryStage == .choosing ? 1 : 0)
-                .allowsHitTesting(directoryStage == .choosing)
-                .accessibilityHidden(directoryStage != .choosing)
-            }
-          }
-        }
-        .parkPageSurface()
-        #if os(macOS)
-        .libraryPageCommands(search: showsSearchField ? { inputFocused = true } : nil,
-                             refresh: canRefreshResults && !showAuthors ? refreshResults : nil, back: goBack)
-        #endif
+        listingDirectoryBody()
       }
     }
     .modifier(LoadedCardRules(session: session, source: site.key,
